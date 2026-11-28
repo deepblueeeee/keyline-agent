@@ -7,14 +7,11 @@ import pytest
 
 from keyline_agent.artifacts import open_text_artifact
 from keyline_agent.context import (
-    AgentContextManager,
     ContextBudgetPolicy,
     ContextCheckpoint,
-    ContextViewError,
-    HistoryEpisode,
-    RawHistorySegment,
-    SourceRange,
+    ContextStateError,
 )
+from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.runtime.state import Run, Session
 from tests.history_support import fresh_store, history
@@ -36,21 +33,14 @@ def _messages(run: Run, count: int) -> tuple[ModelMessage, ...]:
     )
 
 
-def test_restore_skips_episode_sources_and_streams_incremental_suffix(
+def test_restore_streams_the_transcript_and_appended_suffix(
     tmp_path: Path,
 ) -> None:
     session = Session(workspace=tmp_path)
     run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
     store = fresh_store(tmp_path, session)
     store.create_run(session, run, _messages(run, 6))
-    checkpoint = ContextCheckpoint(
-        source_message_count=6,
-        recent_start=5,
-        episodes=(
-            HistoryEpisode(SourceRange(0, 3), "Completed stage", "The stage is done."),
-        ),
-        reduced_message_count=6,
-    )
+    checkpoint = ContextCheckpoint(source_message_count=6)
     saved = store.save_context_checkpoint(run.context_scope_id, checkpoint)
     store.checkpoint_run(
         session,
@@ -69,11 +59,10 @@ def test_restore_skips_episode_sources_and_streams_incremental_suffix(
     )
     manager.restore(session.context_scope, saved, store.message_count(run.context_scope_id), read)
 
-    view = manager.capture(session, run)
-    assert reads == [(4, 7)]
-    assert view.history[0] == checkpoint.episodes[0]
-    assert isinstance(view.history[1], RawHistorySegment)
-    assert tuple(manager._synchronized_state(run.context_scope_id).messages) == (4, 5, 6)
+    context = manager.build(session, run)
+    assert reads == [(0, 7)]
+    assert context.messages == tuple(history(store, session))
+    assert manager.message_count(session.context_scope) == 7
     assert manager.pending_checkpoint(session.context_scope) is None
 
 
@@ -106,13 +95,17 @@ def test_masking_checkpoint_restores_identical_view_without_changing_raw_history
     )
     appended = store.create_run(session, run, messages)
     policy = ContextBudgetPolicy(
+        context_window_tokens=10_000,
+        reserved_output_tokens=0,
+        pressure_trigger_ratio=0.05,
+        pressure_target_ratio=0.025,
         protected_recent_messages=1,
         protected_recent_tokens=0,
         max_tool_result_tokens=600,
     )
     manager = AgentContextManager(policy, Characters())
     manager.ingest_messages(session.context_scope, appended)
-    assert manager.mask_oldest_stale_result(session.context_scope)
+    manager.prepare(session, run, (), instructions="")
     pending = manager.pending_checkpoint(session.context_scope)
     assert pending is not None
     saved = store.save_context_checkpoint(run.context_scope_id, pending)
@@ -190,11 +183,8 @@ def test_restore_rebuilds_externalized_result_and_reuses_its_path(
     "checkpoint",
     (
         ContextCheckpoint(source_message_count=4),
-        ContextCheckpoint(
-            source_message_count=3,
-            recent_start=2,
-            episodes=(HistoryEpisode(SourceRange(1, 1), "gap", "invalid"),),
-        ),
+        ContextCheckpoint(source_message_count=3, stale_mask_through=(1, 0)),
+        ContextCheckpoint(source_message_count=3, stale_mask_through=(3, 0)),
     ),
 )
 def test_restore_rejects_incompatible_or_invalid_metadata(
@@ -206,7 +196,7 @@ def test_restore_rejects_incompatible_or_invalid_metadata(
     store.create_run(session, run, _messages(run, 3))
     manager = AgentContextManager(estimator=Characters())
 
-    with pytest.raises(ContextViewError):
+    with pytest.raises(ContextStateError):
         manager.restore(
             session.context_scope,
             replace(checkpoint, revision=1),

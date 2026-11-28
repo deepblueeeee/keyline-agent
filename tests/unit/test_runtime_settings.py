@@ -57,7 +57,6 @@ context_window_tokens = 32768
     assert settings.provider.max_tokens == 4096
     assert settings.context.reserved_output_tokens == 4096
     assert settings.context.hard_input_tokens == 28672
-    assert settings.context.condenser_input_tokens == 28672
     assert settings.context.pressure_trigger_ratio == defaults.pressure_trigger_ratio
     assert settings.context.pressure_target_ratio == defaults.pressure_target_ratio
     assert settings.context.protected_recent_messages == defaults.protected_recent_messages
@@ -81,7 +80,6 @@ context_window_tokens = 32768
         ),
         ("[context]\npressure_trigger_ratio = 0.9\n", "pressure_trigger_ratio"),
         ("[context]\nreserved_output_tokens = 20000\n", "reserved_output_tokens"),
-        ("[context]\ncondenser_input_tokens = 20000\n", "condenser_input_tokens"),
         ("[context]\nunknown_key = 42\n", "unknown_key"),
         ("[approval]\nmode = 'unknown'\n", "approval.mode"),
         ("[approval]\nmode = true\n", "approval.mode"),

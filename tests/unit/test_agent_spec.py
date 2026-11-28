@@ -1,7 +1,8 @@
 import pytest
 
-from keyline_agent.context import AgentContextManager, ContextViewError
+from keyline_agent.context import ContextStateError
 from keyline_agent.context.budget import ContextBudgetPolicy
+from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.errors import ModelProtocolError
 from keyline_agent.models.protocol import ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
@@ -218,7 +219,7 @@ async def test_run_rejects_context_manager_bound_to_another_scope(tmp_path) -> N
         agent_spec_id="main",
     )
 
-    with pytest.raises(ContextViewError, match="belongs to scope"):
+    with pytest.raises(ContextStateError, match="belongs to scope"):
         await start_run(
             session,
             run,

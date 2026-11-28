@@ -5,19 +5,14 @@ from pathlib import Path
 import pytest
 
 from keyline_agent.context import (
-    AgentContextManager,
-    ContextView,
-    ContextViewError,
-    HistoryEpisode,
-    RawHistorySegment,
-    RecentContext,
+    ContextStateError,
     SequencedMessage,
-    SourceRange,
 )
+from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.runtime.state import Dependency, DependencyKind, Run, Session
 from keyline_agent.tools import TEXT_WAIT_TOOL
-from tests.history_support import ingest, run_async
+from tests.history_support import ingest
 
 
 def _session_run(tmp_path: Path) -> tuple[Session, Run]:
@@ -74,13 +69,12 @@ def test_build_renders_current_plan(tmp_path: Path) -> None:
     assert state["plan"] == ["Inspect the implementation", "Run focused tests"]
 
 
-@run_async
-async def test_tool_protocol_notes_follow_visible_tools_and_agent_instructions(
+def test_tool_protocol_notes_follow_visible_tools_and_agent_instructions(
     tmp_path: Path,
 ) -> None:
     session, run = _session_run(tmp_path)
     manager = AgentContextManager()
-    context = await manager.prepare(
+    context = manager.prepare(
         session,
         run,
         (TEXT_WAIT_TOOL,),
@@ -94,15 +88,15 @@ async def test_tool_protocol_notes_follow_visible_tools_and_agent_instructions(
     assert "update_plan" not in context.system_prompt
 
     other_session, other_run = _session_run(tmp_path / "other")
-    with pytest.raises(ContextViewError, match="belongs to scope"):
-        await manager.prepare(
+    with pytest.raises(ContextStateError, match="belongs to scope"):
+        manager.prepare(
             other_session,
             other_run,
             (),
             instructions="Explore the repository structure.",
         )
     other_manager = AgentContextManager(scope_id=other_run.context_scope_id)
-    other = await other_manager.prepare(
+    other = other_manager.prepare(
         other_session,
         other_run,
         (),
@@ -138,9 +132,7 @@ def test_build_is_read_only_and_requires_explicit_ingress(tmp_path: Path) -> Non
     assert messages == original_messages
 
 
-def test_capture_preserves_exact_state_and_sequences_complete_history(
-    tmp_path: Path,
-) -> None:
+def test_build_snapshots_runtime_state_and_leaves_message_source_intact(tmp_path: Path) -> None:
     session, run = _session_run(tmp_path)
     dependency = Dependency(
         tool_call_id="ask",
@@ -150,171 +142,42 @@ def test_capture_preserves_exact_state_and_sequences_complete_history(
     run.add_dependency(dependency)
     run.plan.append("Check compatibility")
     messages = [
-            ModelMessage("user", ({"type": "text", "text": "request"},), "prior"),
-            ModelMessage("assistant", ({"type": "text", "text": "response"},), "prior"),
-        ]
-    manager = AgentContextManager()
-    ingest(manager, session, messages)
-    view = manager.capture(
-        session,
-        run,
-        constraints=("Preserve the public API",),
-    )
-    run.plan.clear()
-    dependency.prompt = "changed after capture"
-
-    context = manager.render(view)
-
-    assert view.exact.plan == ("Check compatibility",)
-    assert view.exact.dependencies[0].prompt == "Which version must remain supported?"
-    assert view.exact.dependencies[0].dependency_id == dependency.dependency_id
-    assert view.exact.dependencies[0].status == "open"
-    assert view.history == ()
-    assert view.source_message_count == 2
-    assert tuple(item.sequence for item in view.protected_recent.messages) == (0, 1)
-    assert tuple(item.message for item in view.protected_recent.messages) == tuple(messages)
-    assert "Preserve the public API" in context.system_prompt
-    assert dependency.dependency_id in context.system_prompt
-    assert context.messages == tuple(messages)
-
-
-def test_capture_and_render_do_not_alias_session_history(tmp_path: Path) -> None:
-    session, run = _session_run(tmp_path)
-    messages = [
-        ModelMessage(
-            "user",
-            ({"type": "text", "text": "important original evidence"},),
-            run.run_id,
-        )
+        ModelMessage("user", ({"type": "text", "text": "request"},), "prior"),
+        ModelMessage("assistant", ({"type": "text", "text": "response"},), "prior"),
     ]
     manager = AgentContextManager()
     ingest(manager, session, messages)
-    view = manager.capture(session, run)
-    context = manager.render(view)
+    context = manager.build(session, run)
+    run.plan.clear()
+    dependency.prompt = "changed after build"
 
+    state = json.loads(context.system_prompt.split("\n\nRuntime state\n", 1)[1])
+    assert state["plan"] == ["Check compatibility"]
+    assert state["dependencies"] == [{
+        "dependency_id": dependency.dependency_id,
+        "tool_call_id": "ask",
+        "kind": "text",
+        "status": "open",
+        "prompt": "Which version must remain supported?",
+    }]
     assert context.messages == tuple(messages)
     context.messages[0].content[0]["text"] = "provider mutation"
-    captured = view.protected_recent.messages[0].message
-    assert captured.content[0]["text"] == "important original evidence"
-    messages[0].content[0]["text"] = "later transcript mutation"
-    assert captured.content[0]["text"] == "important original evidence"
+    messages[0].content[0]["text"] = "transcript mutation"
+    updated = manager.build(session, run)
+    assert updated.messages[0].content[0]["text"] == "request"
+    assert updated.plan == ()
+    assert "changed after build" in updated.system_prompt
 
 
-def test_render_interleaves_raw_history_episode_and_protected_recent(
-    tmp_path: Path,
+@pytest.mark.parametrize("sequences", [(1,), (0, 0), (0, 2), (0, 1, 0)])
+def test_ingress_rejects_invalid_sequences_without_appending(
+    tmp_path: Path, sequences: tuple[int, ...],
 ) -> None:
     session, run = _session_run(tmp_path)
-    exact = AgentContextManager().capture(session, run).exact
-    source = tuple(
-        SequencedMessage(
-            sequence,
-            ModelMessage(
-                "user" if sequence % 2 == 0 else "assistant",
-                ({"type": "text", "text": f"message {sequence}"},),
-                "source-run",
-            ),
+    manager = AgentContextManager()
+    message = ModelMessage("user", ({"type": "text", "text": "input"},), run.run_id)
+    with pytest.raises(ContextStateError, match="contiguously"):
+        manager.ingest_messages(
+            session.context_scope, (SequencedMessage(n, message) for n in sequences),
         )
-        for sequence in range(5)
-    )
-    view = ContextView(
-        exact=exact,
-        history=(
-            RawHistorySegment(source[:2]),
-            HistoryEpisode(
-                SourceRange(2, 3),
-                "Completed adapter investigation",
-                "Confirmed the fallback is required and its focused tests passed.",
-            ),
-        ),
-        protected_recent=RecentContext(source[4:]),
-        source_message_count=5,
-    )
-
-    context = AgentContextManager().render(view)
-
-    assert [message.content[0]["text"] for message in context.messages] == [
-        "message 0",
-        "message 1",
-        (
-            "[Compacted history episode; source messages 2-3]\n"
-            "Title: Completed adapter investigation\n"
-            "Summary: Confirmed the fallback is required and its focused tests passed."
-        ),
-        "message 4",
-    ]
-    assert context.messages[2].role == "user"
-    assert context.messages[2].run_id == ""
-    context.messages[0].content[0]["text"] = "mutated"
-    assert source[0].message.content[0]["text"] == "message 0"
-
-
-def _invalid_view(tmp_path: Path, case: str) -> ContextView:
-    session, run = _session_run(tmp_path)
-    exact = AgentContextManager().capture(session, run).exact
-
-    def item(sequence: int) -> SequencedMessage:
-        return SequencedMessage(
-            sequence,
-            ModelMessage("user", ({"type": "text", "text": str(sequence)},)),
-        )
-
-    if case == "missing":
-        return ContextView(
-            exact,
-            protected_recent=RecentContext((item(1),)),
-            source_message_count=2,
-        )
-    if case == "overlap":
-        return ContextView(
-            exact,
-            history=(HistoryEpisode(SourceRange(0, 1), "done", "done"),),
-            protected_recent=RecentContext((item(1),)),
-            source_message_count=2,
-        )
-    if case == "out_of_order":
-        return ContextView(
-            exact,
-            history=(
-                HistoryEpisode(SourceRange(1, 1), "later", "later"),
-                HistoryEpisode(SourceRange(0, 0), "earlier", "earlier"),
-            ),
-            source_message_count=2,
-        )
-    if case == "noncontinuous_raw":
-        return ContextView(
-            exact,
-            history=(RawHistorySegment((item(0), item(2))),),
-            source_message_count=3,
-        )
-    if case == "out_of_bounds":
-        return ContextView(
-            exact,
-            history=(HistoryEpisode(SourceRange(0, 2), "too far", "too far"),),
-            source_message_count=2,
-        )
-    if case == "invalid_range":
-        return ContextView(
-            exact,
-            history=(HistoryEpisode(SourceRange(1, 0), "invalid", "invalid"),),
-        )
-    if case == "empty_raw":
-        return ContextView(exact, history=(RawHistorySegment(()),))
-    return ContextView(exact, source_message_count=-1)
-
-
-@pytest.mark.parametrize(
-    "case",
-    [
-        "missing",
-        "overlap",
-        "out_of_order",
-        "noncontinuous_raw",
-        "out_of_bounds",
-        "invalid_range",
-        "empty_raw",
-        "negative_count",
-    ],
-)
-def test_render_rejects_invalid_context_views(tmp_path: Path, case: str) -> None:
-    with pytest.raises(ContextViewError):
-        AgentContextManager().render(_invalid_view(tmp_path, case))
+    assert manager.build(session, run).messages == ()

@@ -6,7 +6,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
-from keyline_agent.context import AgentContextManager, SequencedMessage
+from keyline_agent.context import SequencedMessage
+from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.runtime.agents import AgentSpec
 from keyline_agent.runtime.persistence import RunStore

@@ -14,13 +14,11 @@ from typing import Any
 
 from keyline_agent.config.provider import DeepSeekConfig, read_deepseek_api_key
 from keyline_agent.context.budget import Utf8TokenEstimator, compact_json
-from keyline_agent.context.condenser import LLMHistoryCondenser
-from keyline_agent.context.reduction import same_tool_round
 from keyline_agent.context.state import SequencedMessage
 from keyline_agent.models.base import ModelAdapter, close_model
 from keyline_agent.models.deepseek_anthropic import DeepSeekAnthropicModel
 from keyline_agent.models.errors import ModelProtocolError, ModelProviderError
-from keyline_agent.models.protocol import ModelMessage
+from keyline_agent.models.protocol import ModelMessage, same_tool_round
 
 from .judge import check_judge_input, judge_json
 
@@ -36,6 +34,8 @@ def read_records(path: Path) -> list[dict[str, Any]]:
 async def generate(
     sample: dict[str, Any], model: ModelAdapter, artifact: Path, *, model_name: str | None = None,
 ) -> dict[str, Any]:
+    from keyline_agent.context.condenser import LLMHistoryCondenser
+
     from .swebench_run import BudgetedModel
 
     history = tuple(
@@ -87,10 +87,7 @@ def covered_input(source: dict[str, Any], episodes: list[dict[str, Any]]) -> lis
     for previous, following in zip(replaced, target[1:], strict=False):
         if previous["sequence"] in endpoints:
             pair = [
-                SequencedMessage(
-                    row["sequence"],
-                    ModelMessage(row["message"]["role"], tuple(row["message"]["content"])),
-                )
+                ModelMessage(row["message"]["role"], tuple(row["message"]["content"]))
                 for row in (previous, following)
             ]
             if same_tool_round(*pair):

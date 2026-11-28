@@ -16,8 +16,8 @@ from pathlib import Path
 import pytest
 
 from keyline_agent import cli
-from keyline_agent.context import ActiveContextManagers
 from keyline_agent.context.budget import ContextBudgetPolicy
+from keyline_agent.context.manager import ActiveContextManagers
 from keyline_agent.inputs import EphemeralSecretStore
 from keyline_agent.models.base import ToolDefinition
 from keyline_agent.models.protocol import ModelContext, ModelTurn, ToolCall

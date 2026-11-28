@@ -10,12 +10,7 @@ from pathlib import Path
 from typing import Any, Literal, cast
 
 from keyline_agent.context.budget import ContextTokenMeasurement
-from keyline_agent.context.state import (
-    ContextCheckpoint,
-    HistoryEpisode,
-    SequencedMessage,
-    SourceRange,
-)
+from keyline_agent.context.state import ContextCheckpoint, SequencedMessage
 from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.runtime.errors import InvalidStateTransitionError
 from keyline_agent.runtime.persistence import RunStore
@@ -46,11 +41,6 @@ from keyline_agent.storage.errors import (
     WorktreeUnavailableError,
 )
 from keyline_agent.storage.schema import initialize_schema
-
-_CONTEXT_CHECKPOINT_FORMAT = {
-    "version": 1,
-    "token_estimator": {"name": "utf8-bytes", "version": 1},
-}
 
 
 class SQLiteStateStore(RunStore):
@@ -863,67 +853,25 @@ def _dump_json(value: Any) -> str:
 
 
 def _dump_context_checkpoint(checkpoint: ContextCheckpoint) -> str:
-    return _dump_json(
-        {
-            "format": _CONTEXT_CHECKPOINT_FORMAT,
-            "state": {
-                "source_message_count": checkpoint.source_message_count,
-                "recent_start": checkpoint.recent_start,
-                "episodes": [
-                    {
-                        "start_sequence": item.source_range.start_sequence,
-                        "end_sequence": item.source_range.end_sequence,
-                        "title": item.title,
-                        "summary": item.summary,
-                    }
-                    for item in checkpoint.episodes
-                ],
-                "stale_mask_through": checkpoint.stale_mask_through,
-                "max_tool_result_tokens": checkpoint.max_tool_result_tokens,
-                "reduced_message_count": checkpoint.reduced_message_count,
-                "token_measurement": (
-                    asdict(checkpoint.token_measurement)
-                    if checkpoint.token_measurement is not None else None
-                ),
-            },
-        }
-    )
+    state = asdict(checkpoint)
+    del state["revision"]
+    return _dump_json(state)
 
 
 def _load_context_checkpoint(value: str, revision: int) -> ContextCheckpoint:
-    data = _load_json(value, "context checkpoint")
-    if not isinstance(data, dict):
-        raise StorageError("Stored context checkpoint is not an object")
-    if data.get("format") != _CONTEXT_CHECKPOINT_FORMAT:
-        raise StorageError("Stored context checkpoint format is unsupported")
-    state = data.get("state")
+    state = _load_json(value, "context checkpoint")
     if not isinstance(state, dict):
-        raise StorageError("Stored context checkpoint state is not an object")
-    episodes_data = state.get("episodes")
-    if not isinstance(episodes_data, list):
-        raise StorageError("Stored context checkpoint episodes are invalid")
+        raise StorageError("Stored context checkpoint is not an object")
     try:
-        episodes = tuple(
-            HistoryEpisode(
-                SourceRange(item["start_sequence"], item["end_sequence"]),
-                item["title"],
-                item["summary"],
-            )
-            for item in episodes_data
-        )
-        cursor = state.get("stale_mask_through")
-        stale_mask_through = None if cursor is None else tuple(cursor)
+        cursor = state["stale_mask_through"]
+        measurement = state["token_measurement"]
         return ContextCheckpoint(
             source_message_count=state["source_message_count"],
-            recent_start=state["recent_start"],
-            episodes=episodes,
-            stale_mask_through=cast(tuple[int, int] | None, stale_mask_through),
+            stale_mask_through=None if cursor is None else tuple(cursor),
             max_tool_result_tokens=state["max_tool_result_tokens"],
-            reduced_message_count=state["reduced_message_count"],
             revision=revision,
             token_measurement=(
-                ContextTokenMeasurement(**state["token_measurement"])
-                if state.get("token_measurement") is not None else None
+                None if measurement is None else ContextTokenMeasurement(**measurement)
             ),
         )
     except (KeyError, TypeError, ValueError):

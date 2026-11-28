@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from keyline_agent.context import AgentContextManager, LLMHistoryCondenser
+from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.errors import KeylineError
 from keyline_agent.models.base import ModelAdapter
 from keyline_agent.models.protocol import ModelMessage, ToolCall
@@ -71,11 +71,8 @@ async def resume_run(
         model = scheduler.model(model)
         manager = context_manager or AgentContextManager(
             policy=agent_spec.default_budget,
-            condenser=LLMHistoryCondenser(model),
             scope_id=run.context_scope_id,
         )
-        if isinstance(manager.condenser, LLMHistoryCondenser):
-            manager.condenser.model = scheduler.model(manager.condenser.model)
         manager.bind_scope(run.context_scope_id)
         _sync_context(run, store, manager)
         message = _run_tail_message(run, store)

@@ -7,12 +7,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from keyline_agent.context import (
-    ActiveContextManagers,
-    AgentContextManager,
-    ContextPressureError,
-    LLMHistoryCondenser,
-)
+from keyline_agent.context import ContextPressureError
+from keyline_agent.context.manager import ActiveContextManagers, AgentContextManager
 from keyline_agent.errors import KeylineError
 from keyline_agent.models.base import ModelAdapter, ToolDefinition
 from keyline_agent.models.errors import ModelProtocolError
@@ -63,7 +59,6 @@ def context_manager_for_run(
     active: ActiveContextManagers,
     run: Run,
     agent_spec: AgentSpec,
-    model: ModelAdapter,
 ) -> AgentContextManager:
     """Configure the manager owned by this run's context stream."""
     manager = active.get(run.context_scope_id)
@@ -73,7 +68,6 @@ def context_manager_for_run(
             scope_id=run.context_scope_id,
         )
         active.register(run.context_scope_id, manager)
-    manager.condenser = LLMHistoryCondenser(model)
     return manager
 
 
@@ -197,7 +191,7 @@ def _sync_context(
     context_manager.ingest_messages(scope, store.read_messages(run.context_scope_id, start, end))
 
 
-async def _prepare_model_context(
+def _prepare_model_context(
     session: Session,
     run: Run,
     tools: tuple[ToolDefinition, ...],
@@ -211,28 +205,18 @@ async def _prepare_model_context(
     if not scope.is_tail(run):
         raise AgentLoopError("Only the context scope tail run can make model requests")
     try:
-        return await context_manager.prepare(
+        return context_manager.prepare(
             session,
             run,
             tools,
             instructions=instructions,
             workspace=workspace,
-            raw_message_reader=lambda scope_id, sequence: _read_raw_message(
-                store, scope_id, sequence
-            ),
         )
     finally:
         checkpoint = context_manager.pending_checkpoint(scope)
         if checkpoint is not None:
             saved = store.save_context_checkpoint(run.context_scope_id, checkpoint)
             context_manager.checkpoint_saved(scope, saved)
-
-
-def _read_raw_message(store: RunStore, scope_id: str, sequence: int) -> ModelMessage:
-    messages = tuple(store.read_messages(scope_id, sequence, sequence + 1))
-    if len(messages) != 1 or messages[0].sequence != sequence:
-        raise AgentLoopError(f"Missing durable message sequence {sequence}")
-    return messages[0].message
 
 
 def _checkpoint(
@@ -246,7 +230,7 @@ def _checkpoint(
 ) -> None:
     messages = tuple(pending_messages)
     if create:
-        appended = store.create_run(session, run, messages)
+        store.create_run(session, run, messages)
         pending_messages.clear()
         _sync_context(run, store, context_manager)
         return
@@ -365,7 +349,7 @@ async def _run_turns(
         try:
             limit = f"/{run.max_steps}" if run.max_steps else ""
             emit(f"Model turn {run.model_turns + 1}{limit}")
-            context = await _prepare_model_context(
+            context = _prepare_model_context(
                 session, run, definitions, agent_spec.instructions, store, context_manager,
                 workspace,
             )
@@ -583,13 +567,8 @@ async def start_run(
         model = scheduler.model(model)
         current_context_manager = context_manager or AgentContextManager(
             policy=agent_spec.default_budget,
-            condenser=LLMHistoryCondenser(model),
             scope_id=run.context_scope_id,
         )
-        if isinstance(current_context_manager.condenser, LLMHistoryCondenser):
-            current_context_manager.condenser.model = scheduler.model(
-                current_context_manager.condenser.model
-            )
         current_context_manager.bind_scope(run.context_scope_id)
         session.workspace = session.workspace.resolve()
         run.transition(RunStatus.RUNNING)
@@ -685,13 +664,8 @@ async def continue_run(
         model = scheduler.model(model)
         current_context_manager = context_manager or AgentContextManager(
             policy=agent_spec.default_budget,
-            condenser=LLMHistoryCondenser(model),
             scope_id=run.context_scope_id,
         )
-        if isinstance(current_context_manager.condenser, LLMHistoryCondenser):
-            current_context_manager.condenser.model = scheduler.model(
-                current_context_manager.condenser.model
-            )
         current_context_manager.bind_scope(run.context_scope_id)
         _sync_context(run, store, current_context_manager)
         tail = _run_tail_message(run, store)

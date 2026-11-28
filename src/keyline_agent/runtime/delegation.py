@@ -6,8 +6,8 @@ import json
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import asdict, dataclass, field
 
-from keyline_agent.context import ActiveContextManagers
 from keyline_agent.context.errors import ContextPressureError
+from keyline_agent.context.manager import ActiveContextManagers
 from keyline_agent.errors import KeylineError
 from keyline_agent.models.base import ModelAdapter, close_model
 from keyline_agent.models.protocol import ModelMessage, ToolCall
@@ -292,7 +292,7 @@ async def _run_child(
             else:
                 await run_blocking(lambda: delegation.worktrees.validate(tree))
         model = delegation.scheduler.model(delegation.model_for_spec(spec))
-        manager = context_manager_for_run(delegation.context_managers, child, spec, model)
+        manager = context_manager_for_run(delegation.context_managers, child, spec)
         if child.status is RunStatus.RUNNING:
             child = await resume_run(
                 session, child, model, registry,
@@ -396,7 +396,7 @@ async def continue_delegation(
         parent.model_name = model_name_for_run(parent, agent_spec)
         output = emit or (lambda _message: None)
         model = delegation.scheduler.model(model)
-        manager = context_manager_for_run(delegation.context_managers, parent, agent_spec, model)
+        manager = context_manager_for_run(delegation.context_managers, parent, agent_spec)
         _sync_context(parent, store, manager)
 
         if parent.status is RunStatus.RUNNING:

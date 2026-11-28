@@ -78,7 +78,6 @@ def load_runtime_settings(*, model_override: str | None = None) -> RuntimeSettin
         defaults,
         context_window_tokens=context_window_tokens,
         reserved_output_tokens=provider.max_tokens,
-        condenser_input_tokens=min(defaults.condenser_input_tokens, input_tokens),
     )
     if policy.pressure_target_tokens <= 0 or (
         policy.pressure_target_tokens >= policy.pressure_trigger_tokens

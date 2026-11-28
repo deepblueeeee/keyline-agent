@@ -5,8 +5,8 @@ from pathlib import Path
 import pytest
 
 import keyline_agent.runtime.delegation as runtime_delegation
-from keyline_agent.context import ActiveContextManagers
 from keyline_agent.context.budget import ContextBudgetPolicy
+from keyline_agent.context.manager import ActiveContextManagers
 from keyline_agent.models.protocol import ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.agents import AgentSpec, child_agent_specs

@@ -4,7 +4,6 @@ from pathlib import Path
 
 import pytest
 
-from keyline_agent.context.condenser import LLMHistoryCondenser
 from keyline_agent.models.protocol import ModelContext, ModelTurn
 from keyline_agent.runtime.errors import AgentLoopError
 from keyline_agent.runtime.scheduler import CooperativeScheduler, run_blocking
@@ -33,7 +32,7 @@ class ControlledModel:
         try:
             await release.wait()
             return ModelTurn(
-                content=({"type": "text", "text": '{"episodes":[]}'},),
+                content=({"type": "text", "text": "finished"},),
                 stop_reason="end_turn",
             )
         finally:
@@ -41,19 +40,19 @@ class ControlledModel:
 
 
 @run_async
-async def test_model_limit_is_shared_with_history_condensation() -> None:
+async def test_model_limit_is_shared_across_agent_requests() -> None:
     scheduler = CooperativeScheduler(max_model_requests=2)
     model = ControlledModel()
     agent = scheduler.model(model)
-    condenser = LLMHistoryCondenser(scheduler.model(model))
+    sibling = scheduler.model(model)
     tasks = [
         asyncio.create_task(agent.complete(_context("first"), ())),
-        asyncio.create_task(condenser.compact_raw((), ())),
+        asyncio.create_task(sibling.complete(_context("second"), ())),
         asyncio.create_task(agent.complete(_context("third"), ())),
     ]
     try:
         assert await asyncio.wait_for(model.started.get(), 1) == "first"
-        assert await asyncio.wait_for(model.started.get(), 1) == ""
+        assert await asyncio.wait_for(model.started.get(), 1) == "second"
         assert model.active == 2
         assert model.started.empty()
         model.releases["first"].set()

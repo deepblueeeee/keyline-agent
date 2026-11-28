@@ -32,7 +32,7 @@ class CooperativeScheduler:
         self._tools = asyncio.Lock()
 
     def model(self, model: ModelAdapter) -> ModelAdapter:
-        """Apply the same request limit to agent turns and history condensation."""
+        """Apply the same request limit to all agent turns."""
         if isinstance(model, _ScheduledModel):
             if model.scheduler is self:
                 return model

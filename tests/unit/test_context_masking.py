@@ -9,18 +9,17 @@ import pytest
 from keyline_agent.artifacts import open_text_artifact
 from keyline_agent.config import DeepSeekConfig
 from keyline_agent.context import (
-    AgentContextManager,
     ContextBudgetPolicy,
     ContextPressureError,
-    ContextView,
-    RawHistorySegment,
     estimate_model_context,
 )
+from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.base import ToolDefinition
-from keyline_agent.models.protocol import ModelMessage, ModelTurn, ToolCall
+from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
-from keyline_agent.runtime.loop import start_run
-from keyline_agent.runtime.state import Run, Session, ToolResult
+from keyline_agent.runtime.dependencies import resolve_text_dependency
+from keyline_agent.runtime.loop import continue_run, start_run
+from keyline_agent.runtime.state import Run, RunStatus, Session, ToolResult
 from keyline_agent.storage.sqlite import SQLiteStateStore
 from keyline_agent.tools.files import read_file
 from keyline_agent.tools.registry import ToolBinding, ToolRegistry
@@ -69,14 +68,14 @@ def _messages(session: Session) -> list[ModelMessage]:
     return _HISTORY[session.session_id]
 
 
-def _capture_after_ingress(
+def _build_after_ingress(
     manager: AgentContextManager,
     session: Session,
     run: Run,
-) -> ContextView:
+) -> ModelContext:
     start = manager.message_count(session.context_scope)
     ingest(manager, session, _messages(session)[start:], start=start)
-    return manager.capture(session, run)
+    return manager.build(session, run)
 
 
 def _apply_pressure(
@@ -84,18 +83,10 @@ def _apply_pressure(
     session: Session,
     run: Run,
     tools: tuple[ToolDefinition, ...] = (),
-) -> ContextView:
+) -> ModelContext:
     start = manager.message_count(session.context_scope)
     ingest(manager, session, _messages(session)[start:], start=start)
-    pressure = manager.measure_pressure(session, run, tools)
-    if pressure >= manager.policy.pressure_trigger_tokens:
-        while (
-            pressure > manager.policy.pressure_target_tokens
-            and manager.mask_oldest_stale_result(session.context_scope)
-        ):
-            pressure = manager.measure_pressure(session, run, tools)
-    manager.ensure_below_hard_limit(pressure)
-    return manager.capture(session, run)
+    return manager.prepare(session, run, tools, instructions="")
 
 
 def _tool_round(
@@ -151,8 +142,7 @@ def test_ingress_externalizes_every_large_result_but_preserves_raw_history(
         estimator,
     )
 
-    view = _capture_after_ingress(manager, session, run)
-    context = manager.render(view)
+    context = _build_after_ingress(manager, session, run)
 
     visible_results = [context.messages[1].content[0], context.messages[3].content[0]]
     assert all(
@@ -167,9 +157,7 @@ def test_ingress_externalizes_every_large_result_but_preserves_raw_history(
     assert "status=failure" in visible_results[1]["content"]
     assert _messages(session)[1].content[0]["content"] == successful
     assert _messages(session)[3].content[0]["content"] == failed
-    assert "tool result externalized" in (
-        view.protected_recent.messages[1].message.content[0]["content"]
-    )
+    assert "tool result externalized" in visible_results[0]["content"]
     successful_stream = open_text_artifact(
         visible_results[0]["content"].split("path=", 1)[1].split("]", 1)[0]
     )
@@ -188,35 +176,37 @@ def test_ingress_externalizes_every_large_result_but_preserves_raw_history(
 
 def test_recent_boundary_uses_larger_message_or_token_window(tmp_path: Path) -> None:
     session, run = _session_run(tmp_path)
-    _messages(session).extend(
-        ModelMessage("user", ({"type": "text", "text": "x"},), run.run_id) for _ in range(12)
+    for index in range(6):
+        _messages(session).extend(_tool_round(run.run_id, str(index), "read_file", "x" * 250))
+    count_based = AgentContextManager(
+        _policy(trigger=0.01, target=0.005, recent_messages=8, recent_tokens=1),
+        CharacterTokenEstimator(),
     )
-    fixed_manager = AgentContextManager(
-        _policy(recent_messages=8, recent_tokens=1), CharacterTokenEstimator()
+    token_based = AgentContextManager(
+        _policy(trigger=0.01, target=0.005, recent_messages=2, recent_tokens=1500),
+        CharacterTokenEstimator(),
     )
-    fixed_view = _capture_after_ingress(fixed_manager, session, run)
-
-    token_manager = AgentContextManager(
-        _policy(recent_messages=2, recent_tokens=400), CharacterTokenEstimator()
-    )
-    token_view = _capture_after_ingress(token_manager, session, run)
-
-    assert len(fixed_view.protected_recent.messages) == 8
-    assert len(token_view.protected_recent.messages) > 2
-    assert isinstance(fixed_view.history[0], RawHistorySegment)
+    for manager in (count_based, token_based):
+        ingest(manager, session, _messages(session))
+        results = manager.prepare(session, run, (), instructions="").messages[1::2]
+        preserved = sum(result.content[0]["content"] == "x" * 250 for result in results)
+        if manager is count_based:
+            assert preserved == 4
+        else:
+            assert 1 < preserved < 6
 
 
 def test_recent_boundary_does_not_split_tool_round(tmp_path: Path) -> None:
     session, run = _session_run(tmp_path)
-    _messages(session).append(
-        ModelMessage("user", ({"type": "text", "text": "old"},), run.run_id)
-    )
+    _messages(session).extend(_tool_round(run.run_id, "old", "read_file", "old result"))
     _messages(session).extend(_tool_round(run.run_id, "read", "read_file", "result"))
-    manager = AgentContextManager(_policy(recent_messages=1), CharacterTokenEstimator())
-
-    view = _capture_after_ingress(manager, session, run)
-
-    assert tuple(item.sequence for item in view.protected_recent.messages) == (1, 2)
+    manager = AgentContextManager(
+        _policy(trigger=0.01, target=0.005, recent_messages=1), CharacterTokenEstimator(),
+    )
+    ingest(manager, session, _messages(session))
+    messages = manager.prepare(session, run, (), instructions="").messages
+    assert messages[-2:] == tuple(_messages(session)[-2:])
+    assert "stale tool result masked" in messages[1].content[0]["content"]
 
 
 def test_pressure_masks_stale_results_oldest_first_until_target(
@@ -243,8 +233,7 @@ def test_pressure_masks_stale_results_oldest_first_until_target(
         estimator,
     )
 
-    view = _apply_pressure(manager, session, run)
-    context = manager.render(view)
+    context = _apply_pressure(manager, session, run)
     masked_sequences = [
         sequence
         for sequence, message in enumerate(context.messages)
@@ -271,10 +260,9 @@ def test_stale_candidates_remain_visible_below_pressure_trigger(tmp_path: Path) 
         CharacterTokenEstimator(),
     )
 
-    view = _apply_pressure(manager, session, run)
+    context = _apply_pressure(manager, session, run)
 
-    assert view.history
-    assert manager.render(view).messages[1].content[0]["content"] == "old result"
+    assert context.messages[1].content[0]["content"] == "old result"
 
 
 def test_pressure_measurement_does_not_execute_masking(tmp_path: Path) -> None:
@@ -299,7 +287,7 @@ def test_pressure_measurement_does_not_execute_masking(tmp_path: Path) -> None:
 
     assert pressure >= manager.policy.pressure_trigger_tokens
     assert before.messages[1].content[0]["content"] == "x" * 2_000
-    assert manager.mask_oldest_stale_result(session.context_scope)
+    manager.prepare(session, run, (), instructions="")
     assert "stale tool result masked" in manager.build(session, run).messages[1].content[0][
         "content"
     ]
@@ -342,8 +330,7 @@ def test_pressure_eligibility_depends_only_on_stale_boundary(
         CharacterTokenEstimator(),
     )
 
-    view = _apply_pressure(manager, session, run)
-    context = manager.render(view)
+    context = _apply_pressure(manager, session, run)
     stale = [
         (sequence, message.content[0]["content"])
         for sequence, message in enumerate(context.messages)
@@ -401,11 +388,14 @@ def test_pressure_masks_every_stale_block_in_multi_result_message(
         CharacterTokenEstimator(),
     )
 
-    view = _apply_pressure(manager, session, run)
-    blocks = manager.render(view).messages[1].content
+    context = _apply_pressure(manager, session, run)
+    blocks = context.messages[1].content
 
     assert "stale tool result masked" in blocks[0]["content"]
     assert "stale tool result masked" in blocks[1]["content"]
+    assert [block["tool_use_id"] for block in blocks] == [
+        block["id"] for block in context.messages[0].content
+    ]
 
 
 def test_ingress_projection_is_replaced_when_result_becomes_stale_mask(
@@ -428,8 +418,8 @@ def test_ingress_projection_is_replaced_when_result_becomes_stale_mask(
         CharacterTokenEstimator(),
     )
 
-    view = _apply_pressure(manager, session, run)
-    assert "stale tool result masked" in manager.render(view).messages[1].content[0]["content"]
+    context = _apply_pressure(manager, session, run)
+    assert "stale tool result masked" in context.messages[1].content[0]["content"]
 
 
 def test_pressure_exhaustion_only_fails_at_hard_limit(tmp_path: Path) -> None:
@@ -443,9 +433,9 @@ def test_pressure_exhaustion_only_fails_at_hard_limit(tmp_path: Path) -> None:
         estimator,
     )
 
-    view = _apply_pressure(above_target, session, run)
+    context = _apply_pressure(above_target, session, run)
 
-    assert estimate_model_context(above_target.render(view), (), estimator) < 10_000
+    assert estimate_model_context(context, (), estimator) < 10_000
 
     hard_limit = AgentContextManager(
         _policy(context_window=4_000, trigger=0.5, target=0.3),
@@ -574,7 +564,7 @@ def test_new_manager_rebuilds_masking_state_from_raw_sqlite_history(
 
     pressure = manager.measure_pressure(session, run, ())
     assert pressure >= manager.policy.pressure_trigger_tokens
-    assert manager.mask_oldest_stale_result(session.context_scope)
+    manager.prepare(session, run, (), instructions="")
     store.checkpoint_run(session, run)
 
     loaded_session = store.load_session(session.session_id)
@@ -585,7 +575,71 @@ def test_new_manager_rebuilds_masking_state_from_raw_sqlite_history(
     )
     restored_pressure = restored.measure_pressure(loaded_session, loaded_run, ())
     assert restored_pressure >= restored.policy.pressure_trigger_tokens
-    assert restored.mask_oldest_stale_result(loaded_session.context_scope)
-    context = restored.build(loaded_session, loaded_run)
+    context = restored.prepare(loaded_session, loaded_run, (), instructions="")
     assert "stale tool result masked" in context.messages[1].content[0]["content"]
     assert history(store, loaded_session)[1].content[0]["content"] == "raw-output"
+
+
+@run_async
+async def test_masked_multi_tool_round_survives_process_recovery(tmp_path: Path) -> None:
+    session, run = _session_run(tmp_path)
+    store = fresh_store(tmp_path, session)
+    registry = ToolRegistry()
+    output = "recorded evidence " * 140
+    registry.register(ToolBinding(
+        ToolDefinition("probe", "Collect evidence", {"type": "object"}),
+        lambda _, arguments: ToolResult(
+            ok=arguments["ok"], stdout=output if arguments["ok"] else "",
+            stderr="" if arguments["ok"] else output,
+        ),
+    ))
+    spec = replace(TEST_AGENT_SPEC, allowed_tools=frozenset({"probe", "wait_for_text"}))
+    policy = _policy(context_window=6_000, target=0.35, recent_messages=0)
+    manager = AgentContextManager(policy, CharacterTokenEstimator())
+    first = ScriptedModel([
+        ModelTurn(
+            (
+                {"type": "tool_use", "id": "ok", "name": "probe", "input": {"ok": True}},
+                {"type": "tool_use", "id": "error", "name": "probe", "input": {"ok": False}},
+            ),
+            (ToolCall("ok", "probe", {"ok": True}), ToolCall("error", "probe", {"ok": False})),
+            "tool_use",
+        ),
+        ModelTurn(
+            ({"type": "tool_use", "id": "ask", "name": "wait_for_text",
+              "input": {"prompt": "Continue?"}},),
+            (ToolCall("ask", "wait_for_text", {"prompt": "Continue?"}),),
+            "tool_use",
+        ),
+    ])
+    await start_run(
+        session, run, first, registry, store=store, agent_spec=spec, context_manager=manager,
+    )
+    assert run.status is RunStatus.WAITING
+    assert store.load_context_checkpoint(run.context_scope_id) is not None
+    original = tuple(store.read_messages(run.context_scope_id))
+
+    reopened = SQLiteStateStore(store.database_path)
+    restored_session = reopened.load_session(session.session_id)
+    restored_run = reopened.load_run(run.run_id)
+    receipt = resolve_text_dependency(
+        restored_session, restored_run, restored_run.open_dependencies()[0].dependency_id, "yes",
+    )
+    second = ScriptedModel([
+        ModelTurn(({"type": "text", "text": "done"},), stop_reason="end_turn"),
+    ])
+    await continue_run(
+        restored_session, restored_run, second, registry, store=reopened,
+        agent_spec=spec, context_manager=AgentContextManager(policy, CharacterTokenEstimator()),
+        pending_messages=(receipt,),
+    )
+    assert restored_run.status is RunStatus.COMPLETED
+    call_message, result_message = second.contexts[0].messages[1:3]
+    assert [block["id"] for block in call_message.content] == ["ok", "error"]
+    assert [block["tool_use_id"] for block in result_message.content] == ["ok", "error"]
+    assert [block["is_error"] for block in result_message.content] == [False, True]
+    assert call_message.run_id == result_message.run_id == run.run_id
+    assert all("stale tool result masked" in block["content"] for block in result_message.content)
+    saved = tuple(reopened.read_messages(run.context_scope_id, 0, len(original)))
+    assert saved == original
+    assert all(output in block["content"] for block in saved[2].message.content)

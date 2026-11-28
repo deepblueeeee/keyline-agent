@@ -28,7 +28,7 @@ from keyline_agent.config import (
     settings_path,
 )
 from keyline_agent.config.settings import RuntimeSettings
-from keyline_agent.context import ActiveContextManagers, AgentContextManager
+from keyline_agent.context.manager import ActiveContextManagers, AgentContextManager
 from keyline_agent.errors import KeylineError
 from keyline_agent.inputs import EphemeralSecretStore, SecretWriter
 from keyline_agent.models.base import ModelAdapter, close_model
@@ -402,7 +402,7 @@ async def _process_current_run(
         resolve_input=lambda child: _resolve_run_input(session, child, secret_writer, terminal),
     )
     current_model = delegation.scheduler.model(current_model)
-    current_context = context_manager_for_run(context_managers, run, agent_spec, current_model)
+    current_context = context_manager_for_run(context_managers, run, agent_spec)
     try:
         if run.status is RunStatus.CREATED:
             run = await start_run(

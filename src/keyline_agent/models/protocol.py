@@ -21,6 +21,19 @@ class ModelMessage:
         return {"role": self.role, "content": list(self.content)}
 
 
+def same_tool_round(previous: ModelMessage, current: ModelMessage) -> bool:
+    if (
+        previous.role != "assistant" or current.role != "user"
+        or previous.run_id != current.run_id
+    ):
+        return False
+    calls = {block.get("id") for block in previous.content if block.get("type") == "tool_use"}
+    return any(
+        block.get("type") == "tool_result" and block.get("tool_use_id") in calls
+        for block in current.content
+    )
+
+
 @dataclass(slots=True, frozen=True)
 class ModelContext:
     system_prompt: str

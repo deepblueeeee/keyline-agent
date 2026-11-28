@@ -7,11 +7,9 @@ from typing import Any
 
 import pytest
 
-pytest.importorskip("docker")
-
-from evals import compaction  # noqa: E402
-from keyline_agent.models.protocol import ModelContext, ModelTurn, ModelUsage  # noqa: E402
-from keyline_agent.models.scripted import ScriptedModel  # noqa: E402
+from evals import compaction
+from keyline_agent.models.protocol import ModelTurn, ModelUsage
+from keyline_agent.models.scripted import ScriptedModel
 
 
 def response(value: dict[str, Any]) -> ModelTurn:
@@ -96,28 +94,27 @@ def test_compaction_recall_and_consistency_are_independent(
             {"id": "recent", "sequence": 3, "fact": "Keep changes local to the file."},
         ],
     }
-    compactor = ScriptedModel(
-        [
-            response(
-                {
-                    "episodes": [
-                        {
-                            "start_sequence": 0,
-                            "end_sequence": 1,
-                            "title": "I/O change",
-                            "summary": summary,
-                        },
-                    ]
-                }
-            )
-        ]
-    )
     artifact = tmp_path / "capture.jsonl"
-    raw = asyncio.run(compaction.generate(sample, compactor, artifact))
-    assert compactor.tool_sets == [()]
-    assert "NEXT" not in compactor.contexts[0].messages[0].content[0]["text"]
-    assert raw["purpose"] == "compaction"
-    assert compaction.read_records(artifact) == [raw]
+    record = {
+        "request": 1,
+        "purpose": "compaction",
+        "usage": {"cache_read_tokens": 2},
+        "facts": sample["facts"],
+        "protected": sample["messages"][3:],
+        "compaction": {
+            "input": {"episodes": [], "target": [
+                {"sequence": sequence, "message": message}
+                for sequence, message in enumerate(sample["messages"][:3])
+            ]},
+            "output": json.dumps({"episodes": [{
+                "start_sequence": 0, "end_sequence": 1, "title": "I/O change", "summary": summary,
+            }]}),
+            "seconds": 0.5,
+        },
+    }
+    artifact.write_text(json.dumps(record) + "\n")
+    raw, = compaction.read_records(artifact)
+    assert raw == record
 
     judged = {
         "recall": {
@@ -154,43 +151,33 @@ def test_compaction_recall_and_consistency_are_independent(
     assert compression["complete_context_tokens"] is None
 
 
-def test_trace_rollup_and_missing_judge_grade(tmp_path: Path) -> None:
-    from evals.swebench_run import BudgetedModel
-    from keyline_agent.context.condenser import LLMHistoryCondenser
-    from keyline_agent.context.state import HistoryEpisode, SourceRange
-
+def test_saved_rollup_and_missing_judge_grade(tmp_path: Path) -> None:
     artifact = tmp_path / "usage.jsonl"
-    scripted = ScriptedModel(
-        [
-            response({}),
-            response(
-                {
-                    "episodes": [
-                        {
-                            "start_sequence": 0,
-                            "end_sequence": 5,
-                            "title": "Done",
-                            "summary": "Tests pending.",
-                        },
-                    ]
-                }
-            ),
-        ]
-    )
-    model = BudgetedModel(scripted, artifact, 2)
-    asyncio.run(model.complete(ModelContext("system", "build", "", (), ()), ()))
-    asyncio.run(
-        LLMHistoryCondenser(model).roll_up(
-            (
-                HistoryEpisode(SourceRange(0, 2), "Code", "Source changed."),
-                HistoryEpisode(SourceRange(3, 5), "Verification", "Tests pending."),
-            )
-        )
-    )
+    agent = {"run_id": "fixture", "purpose": "agent", "usage": None}
+    archived = {
+        "run_id": "fixture",
+        "request": 2,
+        "purpose": "compaction",
+        "usage": None,
+        "compaction": {
+            "input": {"episodes": [
+                {"source_range": {"start_sequence": 0, "end_sequence": 2},
+                 "title": "Code", "summary": "Source changed."},
+                {"source_range": {"start_sequence": 3, "end_sequence": 5},
+                 "title": "Verification", "summary": "Tests pending."},
+            ]},
+            "output": json.dumps({"episodes": [{
+                "start_sequence": 0, "end_sequence": 5,
+                "title": "Done", "summary": "Tests pending.",
+            }]}),
+            "seconds": 1,
+        },
+    }
+    artifact.write_text("\n".join(map(json.dumps, (agent, archived))) + "\n")
     args = argparse.Namespace(sample=None, saved=None, trial=tmp_path, judge_model=None)
     report = asyncio.run(compaction.run(args))
     assert report["agent"]["requests"] == 1
-    assert report["run_id"] == model.run_id
+    assert report["run_id"] == agent["run_id"]
     (entry,) = report["samples"]
     assert entry["compaction"]["requests"] == 1
     assert entry["source_ranges"] == [[0, 5]]

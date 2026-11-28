@@ -6,7 +6,7 @@ from copy import deepcopy
 
 from keyline_agent.artifacts import ArtifactReferenceError, StoredTextArtifact
 from keyline_agent.context.budget import TokenEstimator, compact_json
-from keyline_agent.context.errors import ContextPressureError, ContextViewError
+from keyline_agent.context.errors import ContextPressureError, ContextStateError
 from keyline_agent.context.outputs import externalize_tool_result
 from keyline_agent.models.protocol import ModelMessage
 
@@ -74,7 +74,7 @@ def _ingress_content(
     try:
         external = externalize_tool_result(run_id, sequence, block_index, content)
     except (OSError, ArtifactReferenceError) as exc:
-        raise ContextViewError(
+        raise ContextStateError(
             f"Could not externalize oversized tool result at source sequence {sequence}"
         ) from exc
     marker = _external_result_marker(

@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from keyline_agent.context import ContextCheckpoint, HistoryEpisode, SourceRange
+from keyline_agent.context import ContextCheckpoint
+from keyline_agent.context.budget import ContextTokenMeasurement
 from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.runtime.persistence import RunStore
 from keyline_agent.runtime.state import (
@@ -165,11 +166,7 @@ def test_context_checkpoint_is_small_separate_metadata_with_revision_cas(
     store.create_run(session, run, tuple(messages))
     checkpoint = ContextCheckpoint(
         source_message_count=3,
-        recent_start=2,
-        episodes=(
-            HistoryEpisode(SourceRange(0, 0), "Investigation", "The fact was established."),
-        ),
-        reduced_message_count=3,
+        token_measurement=ContextTokenMeasurement(900, 2, "0" * 64, 40),
     )
 
     saved = store.save_context_checkpoint(run.context_scope_id, checkpoint)
@@ -181,11 +178,9 @@ def test_context_checkpoint_is_small_separate_metadata_with_revision_cas(
             "SELECT snapshot_json FROM context_checkpoints WHERE scope_id = ?",
             (run.context_scope_id,),
         ).fetchone()[0]
-    assert "The fact was established." in snapshot
     assert "需要用户决定" not in snapshot
-    assert json.loads(snapshot)["format"]["token_estimator"] == {
-        "name": "utf8-bytes",
-        "version": 1,
+    assert set(json.loads(snapshot)) == {
+        "source_message_count", "stale_mask_through", "max_tool_result_tokens", "token_measurement",
     }
     with pytest.raises(StorageError, match="revision is stale"):
         store.save_context_checkpoint(run.context_scope_id, checkpoint)
@@ -199,14 +194,39 @@ def test_context_checkpoint_is_small_separate_metadata_with_revision_cas(
         store.save_context_checkpoint(run.context_scope_id, saved)
 
     payload = json.loads(snapshot)
-    payload["format"]["token_estimator"]["version"] = 99
+    payload["token_measurement"]["tokens"] = -1
     with sqlite3.connect(database) as connection:
         connection.execute(
             "UPDATE context_checkpoints SET snapshot_json = ? WHERE scope_id = ?",
             (json.dumps(payload), run.context_scope_id),
         )
-    with pytest.raises(StorageError, match="format is unsupported"):
+    with pytest.raises(StorageError, match="checkpoint fields are invalid"):
         store.load_context_checkpoint(run.context_scope_id)
+
+
+def test_migration_discards_derived_checkpoint_and_preserves_transcript(tmp_path: Path) -> None:
+    database = tmp_path / "keyline.db"
+    store = SQLiteStateStore(database)
+    session = Session(workspace=tmp_path)
+    store.create_session(session)
+    run, messages = _waiting_run(session)
+    transcript = store.create_run(session, run, tuple(messages))
+    durable_run = store.load_run(run.run_id)
+    with sqlite3.connect(database) as connection:
+        connection.execute("PRAGMA user_version = 16")
+        connection.execute(
+            "INSERT INTO context_checkpoints VALUES (?, ?, ?)",
+            (run.context_scope_id, 1, '{"format":{"version":1},"state":{"episodes":[]}}'),
+        )
+
+    reopened = SQLiteStateStore(database)
+    assert reopened.load_context_checkpoint(run.context_scope_id) is None
+    assert tuple(reopened.read_messages(run.context_scope_id)) == transcript
+    assert reopened.load_run(run.run_id) == durable_run
+    assert reopened.load_context_scope(run.context_scope_id).is_tail(run)
+    assert reopened.save_context_checkpoint(
+        run.context_scope_id, ContextCheckpoint(source_message_count=len(messages)),
+    ).revision == 1
 
 
 @pytest.mark.parametrize("old_version", [7, 11])

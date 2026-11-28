@@ -1,55 +1,49 @@
-"""Pure validation and Anthropic Messages rendering for ContextView."""
+"""Render an Anthropic Messages request from a Run and ordinary messages."""
 
 from __future__ import annotations
 
 import json
 from copy import deepcopy
-from dataclasses import asdict
+from pathlib import Path
 
-from keyline_agent.context.errors import ContextViewError
-from keyline_agent.context.state import (
-    ContextView,
-    ExactContext,
-    HistoryEpisode,
-    HistorySegment,
-    RawHistorySegment,
-    SequencedMessage,
-    SourceRange,
-)
 from keyline_agent.models.base import ToolDefinition
 from keyline_agent.models.protocol import ModelContext, ModelMessage
+from keyline_agent.runtime.state import Run
 
 
-def render_context_view(
-    view: ContextView,
-    *,
-    instructions: str = "",
-    tools: tuple[ToolDefinition, ...] = (),
+def render_context(
+    run: Run,
+    workspace: Path,
+    messages: tuple[ModelMessage, ...],
+    instructions: str,
+    tools: tuple[ToolDefinition, ...],
 ) -> ModelContext:
-    """Validate and render a ContextView without changing its source data."""
-    _validate_view(view)
-    exact = view.exact
-    prompt = _system_prompt(exact, instructions, tools)
-
-    messages: list[ModelMessage] = []
-    for segment in view.history:
-        if isinstance(segment, RawHistorySegment):
-            messages.extend(item.message for item in segment.messages)
-        else:
-            messages.append(_render_episode(segment))
-    messages.extend(item.message for item in view.protected_recent.messages)
-
+    state: dict[str, object] = {
+        "goal": run.goal,
+        "workspace": str(workspace),
+        "plan": tuple(run.plan),
+        "dependencies": [
+            {
+                "dependency_id": dependency.dependency_id,
+                "tool_call_id": dependency.tool_call_id,
+                "kind": dependency.kind.value,
+                "prompt": dependency.prompt,
+                "status": dependency.status.value,
+            }
+            for dependency in run.dependencies
+        ],
+    }
     return ModelContext(
-        system_prompt=prompt,
-        goal=exact.goal,
-        workspace=exact.workspace,
-        plan=exact.plan,
-        messages=deepcopy(tuple(messages)),
+        system_prompt=_system_prompt(state, instructions, tools),
+        goal=run.goal,
+        workspace=str(workspace),
+        plan=tuple(run.plan),
+        messages=deepcopy(messages),
     )
 
 
 def _system_prompt(
-    exact: ExactContext,
+    state: dict[str, object],
     instructions: str,
     tools: tuple[ToolDefinition, ...],
 ) -> str:
@@ -104,13 +98,6 @@ def _system_prompt(
             "- A turn may contain multiple delegate calls, but no other tools. Each child "
             "uses its own message history; results arrive together after every child finishes."
         )
-    state = {
-        "goal": exact.goal,
-        "workspace": exact.workspace,
-        "plan": exact.plan,
-        "constraints": exact.constraints,
-        "dependencies": [asdict(item) for item in exact.dependencies],
-    }
     return (
         "Harness protocol\n"
         + "\n".join(protocol)
@@ -119,67 +106,3 @@ def _system_prompt(
         + "\n\nRuntime state\n"
         + json.dumps(state, ensure_ascii=False)
     )
-
-
-def _segment_range(segment: HistorySegment) -> SourceRange:
-    if isinstance(segment, HistoryEpisode):
-        return segment.source_range
-    if not segment.messages:
-        raise ContextViewError("A raw history segment cannot be empty")
-    return SourceRange(segment.messages[0].sequence, segment.messages[-1].sequence)
-
-
-def _validate_sequenced_messages(
-    messages: tuple[SequencedMessage, ...], description: str
-) -> None:
-    if not messages:
-        return
-    expected = messages[0].sequence
-    for item in messages:
-        if item.sequence != expected:
-            raise ContextViewError(f"{description} messages must have continuous sequences")
-        expected += 1
-
-
-def _validate_view(view: ContextView) -> None:
-    if view.source_message_count < 0:
-        raise ContextViewError("source_message_count cannot be negative")
-
-    expected_sequence = 0
-    for segment in view.history:
-        if isinstance(segment, RawHistorySegment):
-            _validate_sequenced_messages(segment.messages, "Raw history")
-        source_range = _segment_range(segment)
-        if (
-            source_range.start_sequence < 0
-            or source_range.end_sequence < source_range.start_sequence
-        ):
-            raise ContextViewError("History segments must use valid source ranges")
-        if source_range.start_sequence != expected_sequence:
-            raise ContextViewError(
-                "Context history must cover source sequences in order without gaps or overlaps"
-            )
-        expected_sequence = source_range.end_sequence + 1
-
-    recent = view.protected_recent.messages
-    _validate_sequenced_messages(recent, "Protected recent")
-    if recent:
-        if recent[0].sequence != expected_sequence:
-            raise ContextViewError(
-                "Protected recent history must follow older history without gaps or overlaps"
-            )
-        expected_sequence = recent[-1].sequence + 1
-
-    if expected_sequence != view.source_message_count:
-        raise ContextViewError("ContextView must cover every source message exactly once")
-
-
-def _render_episode(episode: HistoryEpisode) -> ModelMessage:
-    source_range = episode.source_range
-    text = (
-        "[Compacted history episode; source messages "
-        f"{source_range.start_sequence}-{source_range.end_sequence}]\n"
-        f"Title: {episode.title}\n"
-        f"Summary: {episode.summary}"
-    )
-    return ModelMessage(role="user", content=({"type": "text", "text": text},))

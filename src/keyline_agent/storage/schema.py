@@ -6,7 +6,7 @@ import sqlite3
 
 from keyline_agent.storage.errors import StorageError
 
-SCHEMA_VERSION = 16
+SCHEMA_VERSION = 17
 
 _WORKTREES = """
 CREATE TABLE worktrees (
@@ -126,15 +126,20 @@ def initialize_schema(connection: sqlite3.Connection) -> None:
         connection.executescript(_SCHEMA)
         connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         return
-    if version == 15:
-        connection.executescript(f"""
-            BEGIN IMMEDIATE;
-            ALTER TABLE runs ADD COLUMN workspace_owner_id TEXT
-                REFERENCES runs(run_id) ON DELETE RESTRICT;
-            {_WORKTREES}
-            PRAGMA user_version = {SCHEMA_VERSION};
-            COMMIT;
-        """)
+    if version in {15, 16}:
+        connection.execute("BEGIN IMMEDIATE")
+        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
+        if version == 15:
+            connection.execute(
+                "ALTER TABLE runs ADD COLUMN workspace_owner_id TEXT "
+                "REFERENCES runs(run_id) ON DELETE RESTRICT"
+            )
+            connection.execute(_WORKTREES)
+        if version in {15, 16}:
+            # Old checkpoints describe a derived view. The transcript is authoritative.
+            connection.execute("DELETE FROM context_checkpoints")
+            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        connection.commit()
         return
     if version != SCHEMA_VERSION:
         raise StorageError(

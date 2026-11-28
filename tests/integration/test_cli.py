@@ -15,7 +15,7 @@ import keyline_agent.cli as cli
 import keyline_agent.runtime.loop as runtime_loop
 from keyline_agent.config import credentials as provider_credentials
 from keyline_agent.config.approval import ApprovalMode
-from keyline_agent.context import AgentContextManager
+from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.protocol import ModelContext, ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.state import (
@@ -341,7 +341,6 @@ def test_run_uses_configured_provider_and_context_budgets(
     assert supplied[0]["max_tokens"] == 4096
     assert policies[0].context_window_tokens == 32768
     assert policies[0].reserved_output_tokens == 4096
-    assert policies[0].condenser_input_tokens == 28672
 
 
 def test_resume_reloads_context_configuration(

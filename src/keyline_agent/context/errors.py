@@ -1,9 +1,11 @@
-"""Errors raised while constructing a model-visible context view."""
+"""Errors raised while constructing model input."""
+
+from keyline_agent.errors import KeylineError
 
 
-class ContextViewError(Exception):
-    """Raised when a ContextView does not map its source history exactly once."""
+class ContextStateError(KeylineError):
+    """The model input cannot be reconstructed from its transcript and metadata."""
 
 
 class ContextPressureError(Exception):
-    """Raised when the model input remains above its hard context limit."""
+    """The model input remains above its hard context limit."""

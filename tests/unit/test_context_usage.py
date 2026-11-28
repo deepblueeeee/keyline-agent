@@ -4,12 +4,8 @@ from pathlib import Path
 import pytest
 
 from keyline_agent.context import (
-    AgentContextManager,
     ContextBudgetPolicy,
     ContextPressureError,
-    HistoryEpisode,
-    SequencedMessage,
-    SourceRange,
 )
 from keyline_agent.context.budget import (
     Utf8TokenEstimator,
@@ -18,6 +14,7 @@ from keyline_agent.context.budget import (
     measure_model_context,
     measure_model_turn,
 )
+from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.protocol import (
     ModelContext,
     ModelMessage,
@@ -191,8 +188,7 @@ async def test_usage_survives_wait_checkpoint_and_process_recovery(tmp_path: Pat
     assert saved.token_measurement.tokens == 11005
 
 
-@run_async
-async def test_low_actual_usage_avoids_unnecessary_compaction(tmp_path: Path) -> None:
+def test_low_actual_usage_avoids_unnecessary_reduction(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
     policy = ContextBudgetPolicy(context_window_tokens=1000, reserved_output_tokens=0)
@@ -204,62 +200,41 @@ async def test_low_actual_usage_avoids_unnecessary_compaction(tmp_path: Path) ->
     ingest(manager, session, (text_message("reply", "assistant"),), start=1)
     assert estimate_model_context(manager.build(session, run), (), manager.estimator) > 1000
     assert manager.measure_pressure(session, run, ()) == 110
-    assert (await manager.prepare(
+    assert (manager.prepare(
         session, run, (), instructions=""
     )).messages == manager.build(session, run).messages
 
 
-@run_async
-async def test_high_actual_usage_triggers_semantic_compaction_even_with_low_estimate(
-    tmp_path: Path,
-) -> None:
-    class Condenser:
-        calls = 0
-
-        async def compact_raw(
-            self,
-            background: tuple[HistoryEpisode, ...],
-            target: tuple[SequencedMessage, ...],
-        ) -> tuple[HistoryEpisode, ...]:
-            self.calls += 1
-            return (
-                HistoryEpisode(
-                    SourceRange(target[0].sequence, target[-1].sequence),
-                    "Old work",
-                    "Done.",
-                ),
-            )
-
-        async def roll_up(self, episodes: tuple[HistoryEpisode, ...]) -> HistoryEpisode | None:
-            return None
-
+def test_high_actual_usage_triggers_masking_even_with_low_estimate(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
     policy = ContextBudgetPolicy(
-        context_window_tokens=10000,
-        reserved_output_tokens=0,
-        protected_recent_messages=1,
-        protected_recent_tokens=0,
+        context_window_tokens=10000, reserved_output_tokens=0,
+        protected_recent_messages=1, protected_recent_tokens=0,
     )
-    condenser = Condenser()
-    manager = AgentContextManager(policy, condenser=condenser)
-    ingest(manager, session, (text_message("x" * 2000),))
+    manager = AgentContextManager(policy)
+    messages = (
+        ModelMessage("assistant", ({"type": "tool_use", "id": "read"},), run.run_id),
+        ModelMessage("user", ({
+            "type": "tool_result", "tool_use_id": "read", "content": "old evidence",
+        },), run.run_id),
+        text_message("Continue"),
+    )
+    ingest(manager, session, messages)
     context = manager.build(session, run)
     turn = ModelTurn(({"type": "text", "text": "reply"},), usage=ModelUsage(8900, 100))
     manager.record_usage(session.context_scope, context, (), turn)
-    ingest(manager, session, (text_message("reply", "assistant"),), start=1)
+    ingest(manager, session, (text_message("reply", "assistant"),), start=len(messages))
     assert estimate_model_context(manager.build(session, run), (), manager.estimator) < 5000
     assert manager.measure_pressure(session, run, ()) == 9000
-    prepared = await manager.prepare(session, run, (), instructions="")
-    assert condenser.calls == 1
-    assert "Compacted history episode" in prepared.messages[0].content[0]["text"]
+    prepared = manager.prepare(session, run, (), instructions="")
+    assert "stale tool result masked" in prepared.messages[1].content[0]["content"]
     assert manager.measure_pressure(session, run, ()) == (
         estimate_model_context(prepared, (), manager.estimator)
     )
 
 
-@run_async
-async def test_actual_usage_enforces_hard_limit_for_protected_context(tmp_path: Path) -> None:
+def test_actual_usage_enforces_hard_limit_for_protected_context(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
     manager = AgentContextManager(
@@ -274,11 +249,10 @@ async def test_actual_usage_enforces_hard_limit_for_protected_context(tmp_path: 
     manager.record_usage(session.context_scope, context, (), turn)
     ingest(manager, session, (text_message("reply", "assistant"),), start=1)
     with pytest.raises(ContextPressureError):
-        await manager.prepare(session, run, (), instructions="")
+        manager.prepare(session, run, (), instructions="")
 
 
-@run_async
-async def test_prepare_measures_the_instructions_passed_for_this_request(tmp_path: Path) -> None:
+def test_prepare_measures_the_instructions_passed_for_this_request(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     run = Run(goal="review", session_id=session.session_id, agent_spec_id="reviewer")
     manager = AgentContextManager()
@@ -295,8 +269,8 @@ async def test_prepare_measures_the_instructions_passed_for_this_request(tmp_pat
     manager.policy = ContextBudgetPolicy(
         context_window_tokens=long_pressure, reserved_output_tokens=0
     )
-    assert short_instructions in (await manager.prepare(
+    assert short_instructions in (manager.prepare(
         session, run, (), instructions=short_instructions
     )).system_prompt
     with pytest.raises(ContextPressureError):
-        await manager.prepare(session, run, (), instructions=long_instructions)
+        manager.prepare(session, run, (), instructions=long_instructions)

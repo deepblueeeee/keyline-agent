@@ -4,14 +4,12 @@ from pathlib import Path
 import pytest
 
 from keyline_agent.context import (
-    ActiveContextManagers,
-    AgentContextManager,
     ContextBudgetPolicy,
     ContextCheckpoint,
-    ContextViewError,
+    ContextStateError,
 )
+from keyline_agent.context.manager import ActiveContextManagers, AgentContextManager
 from keyline_agent.models.protocol import ModelMessage
-from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.agents import AgentSpec
 from keyline_agent.runtime.errors import AgentLoopError
 from keyline_agent.runtime.loop import context_manager_for_run
@@ -58,13 +56,12 @@ def test_runtime_context_managers_reuse_only_the_same_stream(tmp_path: Path) -> 
     child_spec = AgentSpec(
         "explorer", "scripted", "Explore the workspace.", default_budget=child_budget
     )
-    model = ScriptedModel(())
     managers = ActiveContextManagers()
 
-    parent_manager = context_manager_for_run(managers, parent, parent_spec, model)
-    child_manager = context_manager_for_run(managers, child, child_spec, model)
+    parent_manager = context_manager_for_run(managers, parent, parent_spec)
+    child_manager = context_manager_for_run(managers, child, child_spec)
 
-    assert parent_manager is context_manager_for_run(managers, followup, parent_spec, model)
+    assert parent_manager is context_manager_for_run(managers, followup, parent_spec)
     assert child_manager is not parent_manager
     assert parent_manager.policy is parent_budget
     assert child_manager.policy is child_budget
@@ -118,15 +115,15 @@ def test_child_run_has_empty_private_history_and_checkpoint(tmp_path: Path) -> N
     managers.register(child.context_scope_id, child_manager)
     assert managers.get(parent.context_scope_id) is parent_manager
     assert managers.get(child.context_scope_id) is child_manager
-    with pytest.raises(ContextViewError, match="already has a manager"):
+    with pytest.raises(ContextStateError, match="already has a manager"):
         managers.register(parent.context_scope_id, AgentContextManager())
-    with pytest.raises(ContextViewError, match="belongs to scope"):
+    with pytest.raises(ContextStateError, match="belongs to scope"):
         managers.register("different-scope", parent_manager)
     _restore(parent_manager, store, parent)
     _restore(child_manager, store, child)
     assert parent_manager.is_initialized(store.load_context_scope(parent.context_scope_id))
     assert child_manager.is_initialized(store.load_context_scope(child.context_scope_id))
-    with pytest.raises(ContextViewError, match="belongs to scope"):
+    with pytest.raises(ContextStateError, match="belongs to scope"):
         parent_manager.build(session, child)
     assert [item.content[0]["text"] for item in parent_manager.build(session, parent).messages] == [
         "parent private history",
