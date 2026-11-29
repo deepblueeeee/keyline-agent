@@ -1,14 +1,17 @@
 """Helpers for tests whose context streams are owned by SQLite."""
 
 import asyncio
+import json
 from collections.abc import Callable, Coroutine
+from dataclasses import asdict
 from functools import wraps
 from pathlib import Path
 from typing import Any, ParamSpec, TypeVar
 
 from keyline_agent.context import SequencedMessage
 from keyline_agent.context.manager import AgentContextManager
-from keyline_agent.models.protocol import ModelMessage
+from keyline_agent.context.state import Handoff
+from keyline_agent.models.protocol import ModelMessage, ModelTurn
 from keyline_agent.runtime.agents import AgentSpec
 from keyline_agent.runtime.persistence import RunStore
 from keyline_agent.runtime.state import Run, Session
@@ -32,6 +35,12 @@ TEST_AGENT_SPEC = AgentSpec(
         }
     ),
 )
+
+
+def compaction_turn(memory: str = "Earlier work", *, state: str = "Ready to continue") -> ModelTurn:
+    handoff = Handoff("Finish the task", "", state, "", "", "", "", "")
+    result = json.dumps({"working_memory": memory, "handoff": asdict(handoff)})
+    return ModelTurn(({"type": "text", "text": result},), stop_reason="end_turn")
 
 
 def fresh_store(path: Path, session: Session) -> SQLiteStateStore:

@@ -27,7 +27,7 @@ from keyline_agent.runtime.dependencies import resolve_text_dependency
 from keyline_agent.runtime.loop import continue_run, start_run
 from keyline_agent.runtime.state import Run, RunStatus, Session
 from keyline_agent.tools.registry import ToolRegistry
-from tests.history_support import TEST_AGENT_SPEC, fresh_store, ingest, run_async
+from tests.history_support import TEST_AGENT_SPEC, compaction_turn, fresh_store, ingest, run_async
 
 
 def text_message(text: str, role: str = "user") -> ModelMessage:
@@ -92,7 +92,7 @@ def test_replaced_or_compressed_history_uses_estimate_until_recalibrated() -> No
     measurement = measure_model_turn(context, (), turn, estimator)
     for messages in (
         (text_message("summary"),),
-        (text_message("masked history"), text_message("reply", "assistant")),
+        (text_message("compacted history"), text_message("reply", "assistant")),
     ):
         changed = replace(context, messages=messages)
         assert measure_model_context(changed, (), estimator, measurement) == (
@@ -188,7 +188,8 @@ async def test_usage_survives_wait_checkpoint_and_process_recovery(tmp_path: Pat
     assert saved.token_measurement.tokens == 11005
 
 
-def test_low_actual_usage_avoids_unnecessary_reduction(tmp_path: Path) -> None:
+@run_async
+async def test_low_actual_usage_avoids_unnecessary_reduction(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
     policy = ContextBudgetPolicy(context_window_tokens=1000, reserved_output_tokens=0)
@@ -200,23 +201,25 @@ def test_low_actual_usage_avoids_unnecessary_reduction(tmp_path: Path) -> None:
     ingest(manager, session, (text_message("reply", "assistant"),), start=1)
     assert estimate_model_context(manager.build(session, run), (), manager.estimator) > 1000
     assert manager.measure_pressure(session, run, ()) == 110
-    assert (manager.prepare(
-        session, run, (), instructions=""
-    )).messages == manager.build(session, run).messages
+    model = ScriptedModel([])
+    prepared = await manager.prepare(session, run, (), model=model, instructions="")
+    assert prepared.messages == manager.build(session, run).messages
+    assert model.contexts == []
 
 
-def test_high_actual_usage_triggers_masking_even_with_low_estimate(tmp_path: Path) -> None:
+@run_async
+async def test_high_actual_usage_triggers_compaction_even_with_low_estimate(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
     policy = ContextBudgetPolicy(
         context_window_tokens=10000, reserved_output_tokens=0,
-        protected_recent_messages=1, protected_recent_tokens=0,
+        protected_recent_tokens=100,
     )
     manager = AgentContextManager(policy)
     messages = (
         ModelMessage("assistant", ({"type": "tool_use", "id": "read"},), run.run_id),
         ModelMessage("user", ({
-            "type": "tool_result", "tool_use_id": "read", "content": "old evidence",
+            "type": "tool_result", "tool_use_id": "read", "content": "old evidence " * 150,
         },), run.run_id),
         text_message("Continue"),
     )
@@ -227,14 +230,19 @@ def test_high_actual_usage_triggers_masking_even_with_low_estimate(tmp_path: Pat
     ingest(manager, session, (text_message("reply", "assistant"),), start=len(messages))
     assert estimate_model_context(manager.build(session, run), (), manager.estimator) < 5000
     assert manager.measure_pressure(session, run, ()) == 9000
-    prepared = manager.prepare(session, run, (), instructions="")
-    assert "stale tool result masked" in prepared.messages[1].content[0]["content"]
+    model = ScriptedModel([compaction_turn("Retained facts from old evidence")])
+    prepared = await manager.prepare(session, run, (), model=model, instructions="")
+    assert len(model.contexts) == 1
+    assert prepared.messages[0].content[0]["text"] == (
+        "Working Memory\nRetained facts from old evidence"
+    )
     assert manager.measure_pressure(session, run, ()) == (
         estimate_model_context(prepared, (), manager.estimator)
     )
 
 
-def test_actual_usage_enforces_hard_limit_for_protected_context(tmp_path: Path) -> None:
+@run_async
+async def test_actual_usage_enforces_hard_limit_for_protected_context(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
     manager = AgentContextManager(
@@ -249,10 +257,11 @@ def test_actual_usage_enforces_hard_limit_for_protected_context(tmp_path: Path) 
     manager.record_usage(session.context_scope, context, (), turn)
     ingest(manager, session, (text_message("reply", "assistant"),), start=1)
     with pytest.raises(ContextPressureError):
-        manager.prepare(session, run, (), instructions="")
+        await manager.prepare(session, run, (), model=ScriptedModel([]), instructions="")
 
 
-def test_prepare_measures_the_instructions_passed_for_this_request(tmp_path: Path) -> None:
+@run_async
+async def test_prepare_measures_the_instructions_passed_for_this_request(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     run = Run(goal="review", session_id=session.session_id, agent_spec_id="reviewer")
     manager = AgentContextManager()
@@ -269,8 +278,9 @@ def test_prepare_measures_the_instructions_passed_for_this_request(tmp_path: Pat
     manager.policy = ContextBudgetPolicy(
         context_window_tokens=long_pressure, reserved_output_tokens=0
     )
-    assert short_instructions in (manager.prepare(
-        session, run, (), instructions=short_instructions
-    )).system_prompt
+    model = ScriptedModel([])
+    prepared = await manager.prepare(session, run, (), model=model, instructions=short_instructions)
+    assert short_instructions in prepared.system_prompt
     with pytest.raises(ContextPressureError):
-        manager.prepare(session, run, (), instructions=long_instructions)
+        await manager.prepare(session, run, (), model=model, instructions=long_instructions)
+    assert model.contexts == []

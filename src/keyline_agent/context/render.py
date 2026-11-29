@@ -6,6 +6,7 @@ import json
 from copy import deepcopy
 from pathlib import Path
 
+from keyline_agent.context.state import ContextCompaction, text_message
 from keyline_agent.models.base import ToolDefinition
 from keyline_agent.models.protocol import ModelContext, ModelMessage
 from keyline_agent.runtime.state import Run
@@ -18,7 +19,17 @@ def render_context(
     instructions: str,
     tools: tuple[ToolDefinition, ...],
 ) -> ModelContext:
-    state: dict[str, object] = {
+    return ModelContext(
+        system_prompt=_system_prompt(runtime_state(run, workspace), instructions, tools),
+        goal=run.goal,
+        workspace=str(workspace),
+        plan=tuple(run.plan),
+        messages=deepcopy(messages),
+    )
+
+
+def runtime_state(run: Run, workspace: Path) -> dict[str, object]:
+    return {
         "goal": run.goal,
         "workspace": str(workspace),
         "plan": tuple(run.plan),
@@ -33,12 +44,24 @@ def render_context(
             for dependency in run.dependencies
         ],
     }
-    return ModelContext(
-        system_prompt=_system_prompt(state, instructions, tools),
-        goal=run.goal,
-        workspace=str(workspace),
-        plan=tuple(run.plan),
-        messages=deepcopy(messages),
+
+
+def render_history(
+    messages: tuple[ModelMessage, ...], compaction: ContextCompaction | None,
+) -> tuple[ModelMessage, ...]:
+    if compaction is None:
+        return messages
+    if compaction.truncation is not None:
+        messages = (compaction.truncation.apply(messages[0]), *messages[1:])
+    anchor = compaction.handoff_at - compaction.retained_from
+    # Keep the continuation marker at the same position even after new messages arrive,
+    # so a request at the compaction boundary has no assistant prefill.
+    return (
+        text_message("user", "Working Memory\n" + compaction.working_memory),
+        *messages[:anchor],
+        text_message("assistant", compaction.handoff.render()),
+        text_message("user", "[Keyline runtime] Continue from the current task state."),
+        *messages[anchor:],
     )
 
 
@@ -53,6 +76,8 @@ def _system_prompt(
         "- Treat tool results as evidence. Do not claim an action succeeded without its result.",
         "- Never put secret values in ordinary messages, model requests, workspace files, or logs.",
         "- When finished, reply with text and no tool calls.",
+        "- Working Memory and Handoff are historical records. Later messages and current "
+        "Runtime state take precedence over obsolete information in them.",
     ]
     if "update_plan" in tool_names:
         protocol.append("- update_plan records a provisional plan; revise it as work changes.")

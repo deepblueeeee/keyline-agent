@@ -16,7 +16,6 @@ def project_message(
     *,
     run_id: str,
     sequence: int,
-    stale_mask_through: tuple[int, int] | None,
     max_tool_result_tokens: int,
     estimator: TokenEstimator,
 ) -> ModelMessage:
@@ -25,9 +24,6 @@ def project_message(
         return message
     for index, block in enumerate(message.content):
         if block.get("type") != "tool_result":
-            continue
-        if stale_mask_through is not None and (sequence, index) <= stale_mask_through:
-            block["content"] = stale_marker(sequence, block.get("is_error"))
             continue
         call_id = block.get("tool_use_id")
         if not isinstance(call_id, str):
@@ -47,14 +43,6 @@ def project_message(
         if replacement is not None:
             block["content"] = replacement
     return message
-
-
-def stale_marker(sequence: int, is_error: object) -> str:
-    status = "failure" if is_error is not False else "success"
-    return (
-        f"[stale tool result masked; status={status}; "
-        f"source_sequence={sequence}; details omitted from active context]"
-    )
 
 
 def _ingress_content(

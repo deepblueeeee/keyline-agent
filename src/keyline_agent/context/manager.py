@@ -1,8 +1,9 @@
-"""Maintain a flat model-visible message sequence for one ContextScope."""
+"""Maintain the active message sequence and compaction state for one ContextScope."""
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterable
+from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
 
@@ -10,16 +11,23 @@ from keyline_agent.context.budget import (
     ContextBudgetPolicy,
     TokenEstimator,
     Utf8TokenEstimator,
-    compact_json,
+    estimate_model_context,
     measure_model_context,
     measure_model_turn,
 )
+from keyline_agent.context.compaction import (
+    CompactionResult,
+    compaction_request,
+    recent_boundary,
+    split_history,
+    validate_tool_rounds,
+)
 from keyline_agent.context.errors import ContextPressureError, ContextStateError
-from keyline_agent.context.projection import project_message, stale_marker
-from keyline_agent.context.render import render_context
-from keyline_agent.context.state import ContextCheckpoint, SequencedMessage
-from keyline_agent.models.base import ToolDefinition
-from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn, same_tool_round
+from keyline_agent.context.projection import project_message
+from keyline_agent.context.render import render_context, render_history, runtime_state
+from keyline_agent.context.state import ContextCheckpoint, ContextCompaction, SequencedMessage
+from keyline_agent.models.base import ModelAdapter, ToolDefinition
+from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn
 from keyline_agent.runtime.state import ContextScope, Run, Session
 
 
@@ -38,7 +46,7 @@ class AgentContextManager:
         self._scope_id: str | None = None
         self._messages: list[ModelMessage] | None = None
         self._saved = ContextCheckpoint(max_tool_result_tokens=self.policy.max_tool_result_tokens)
-        self._stale_mask_through = self._saved.stale_mask_through
+        self._compaction = self._saved.compaction
         self._token_measurement = self._saved.token_measurement
         if scope_id is not None:
             self.bind_scope(scope_id)
@@ -59,7 +67,8 @@ class AgentContextManager:
 
     def message_count(self, scope: ContextScope) -> int:
         self.bind_scope(scope.scope_id)
-        return len(self._messages or ())
+        start = self._compaction.retained_from if self._compaction is not None else 0
+        return start + len(self._messages or ())
 
     def build(
         self,
@@ -73,33 +82,80 @@ class AgentContextManager:
         """Render the current messages and authoritative Run state."""
         self.bind_scope(run.context_scope_id)
         path = workspace if workspace is not None else run.workspace(session)
-        return render_context(run, path, tuple(self._messages or ()), instructions, tools)
+        messages = render_history(tuple(self._messages or ()), self._compaction)
+        return render_context(run, path, messages, instructions, tools)
 
-    def prepare(
+    async def prepare(
         self,
         session: Session,
         run: Run,
         tools: tuple[ToolDefinition, ...],
         *,
+        model: ModelAdapter,
         instructions: str,
         workspace: Path | None = None,
+        save_checkpoint: Callable[[ContextCheckpoint], ContextCheckpoint] | None = None,
     ) -> ModelContext:
-        """Apply the existing tool-output pressure policy before requesting the model."""
+        """Compact once under pressure and commit only after validating the new request."""
         context = self.build(session, run, tools, instructions=instructions, workspace=workspace)
         pressure = self._measure(context, tools)
-        if pressure >= self.policy.pressure_trigger_tokens:
-            messages = self._messages or []
-            boundary = _recent_start(messages, self.policy, self.estimator)
-            while pressure > self.policy.pressure_target_tokens and self._mask_next(boundary):
-                context = self.build(
-                    session, run, tools, instructions=instructions, workspace=workspace,
-                )
-                pressure = self._measure(context, tools)
-        if pressure >= self.policy.hard_input_tokens:
-            raise ContextPressureError(
-                "Model input remains above the hard context limit after context reduction"
+        hard_limit = self.policy.hard_input_tokens
+        if pressure < self.policy.pressure_trigger_tokens and pressure <= hard_limit:
+            return context
+
+        previous = self._compaction
+        messages = tuple(self._messages or ())
+        first = previous.retained_from if previous else 0
+        count = first + len(messages)
+        if previous is not None and previous.handoff_at == count:
+            if pressure > hard_limit:
+                raise ContextPressureError("Already compacted history exceeds the hard limit")
+            return context
+
+        validate_tool_rounds(context.messages)
+        previous_cut = previous.truncation if previous else None
+        boundary, cut = recent_boundary(
+            messages, previous_cut, self.policy.protected_recent_tokens, self.estimator,
+        )
+        replaced, retained = split_history(messages, previous_cut, boundary, cut)
+        if not replaced:
+            raise ContextPressureError("No history can be compacted within the recent token budget")
+
+        state = runtime_state(run, Path(context.workspace))
+        state["agent_instructions"] = instructions
+        retained_from = first + boundary
+        request = compaction_request(context, previous, replaced, retained, state, retained_from)
+        estimate_before = estimate_model_context(context, tools, self.estimator)
+        request_tokens = estimate_model_context(request, (), self.estimator)
+        if request_tokens + max(0, pressure - estimate_before) > hard_limit:
+            raise ContextPressureError("Compaction input exceeds the hard context limit")
+
+        result = CompactionResult.from_turn(await model.complete(request, ()))
+        compaction = ContextCompaction(
+            result.working_memory, result.handoff, retained_from, count, cut,
+        )
+        candidate = replace(
+            context, messages=deepcopy(render_history(messages[boundary:], compaction)),
+        )
+        validate_tool_rounds(candidate.messages)
+        estimate_after = estimate_model_context(candidate, tools, self.estimator)
+        if estimate_after > hard_limit:
+            raise ContextPressureError("Compacted context exceeds the hard context limit")
+        if estimate_after >= min(pressure, estimate_before):
+            raise ContextPressureError("Compaction did not reduce context usage")
+
+        if save_checkpoint is not None:
+            checkpoint = replace(
+                self._saved, source_message_count=count, compaction=compaction,
+                token_measurement=None,
             )
-        return context
+            saved = save_checkpoint(checkpoint)
+            _validate_saved_checkpoint(checkpoint, saved)
+            self._saved = saved
+        self._messages = list(messages[boundary:])
+        self._compaction = compaction
+        self._token_measurement = None
+        return candidate
 
     def restore(
         self,
@@ -114,23 +170,24 @@ class AgentContextManager:
             raise ContextStateError("Context state is already initialized")
         saved = checkpoint or self._saved
         _validate_checkpoint(saved, source_message_count)
+        compaction = saved.compaction
+        start = compaction.retained_from if compaction else 0
         messages = self._project(
-            scope.scope_id, read_messages(0, source_message_count), 0,
-            saved.stale_mask_through, saved.max_tool_result_tokens,
+            scope.scope_id, read_messages(start, source_message_count), start,
+            saved.max_tool_result_tokens,
         )
-        if len(messages) != source_message_count:
+        if len(messages) != source_message_count - start:
             raise ContextStateError("Durable history does not match its reported length")
-        if saved.stale_mask_through is not None:
-            sequence, index = saved.stale_mask_through
-            message = messages[sequence]
-            if (
-                message.role != "user" or index >= len(message.content)
-                or message.content[index].get("type") != "tool_result"
-            ):
-                raise ContextStateError("Stale mask cursor does not reference a tool result")
+        if compaction is not None:
+            try:
+                validate_tool_rounds(
+                    render_history(tuple(messages), compaction), allow_pending_tail=True,
+                )
+            except (ValueError, ContextPressureError) as exc:
+                raise ContextStateError("Invalid compacted history in checkpoint") from exc
         self._messages = messages
         self._saved = saved
-        self._stale_mask_through = saved.stale_mask_through
+        self._compaction = compaction
         self._token_measurement = saved.token_measurement
 
     def ingest_messages(
@@ -139,8 +196,7 @@ class AgentContextManager:
         """Append a contiguous batch of committed messages without changing its source."""
         start = self.message_count(scope)
         projected = self._project(
-            scope.scope_id, messages, start,
-            self._stale_mask_through, self._saved.max_tool_result_tokens,
+            scope.scope_id, messages, start, self._saved.max_tool_result_tokens,
         )
         if self._messages is None:
             self._messages = projected
@@ -149,7 +205,7 @@ class AgentContextManager:
 
     def _project(
         self, scope_id: str, messages: Iterable[SequencedMessage], start: int,
-        cursor: tuple[int, int] | None, tool_result_limit: int,
+        tool_result_limit: int,
     ) -> list[ModelMessage]:
         projected = []
         for sequence, item in enumerate(messages, start):
@@ -159,7 +215,7 @@ class AgentContextManager:
                 )
             projected.append(project_message(
                 item.message, run_id=scope_id, sequence=sequence,
-                stale_mask_through=cursor, max_tool_result_tokens=tool_result_limit,
+                max_tool_result_tokens=tool_result_limit,
                 estimator=self.estimator,
             ))
         return projected
@@ -167,19 +223,20 @@ class AgentContextManager:
     def pending_checkpoint(self, scope: ContextScope) -> ContextCheckpoint | None:
         count = self.message_count(scope)
         if (
-            self._stale_mask_through == self._saved.stale_mask_through
+            self._compaction == self._saved.compaction
             and self._token_measurement == self._saved.token_measurement
         ):
             return None
         return replace(
-            self._saved, source_message_count=count, stale_mask_through=self._stale_mask_through,
+            self._saved, source_message_count=count, compaction=self._compaction,
             token_measurement=self._token_measurement,
         )
 
     def checkpoint_saved(self, scope: ContextScope, checkpoint: ContextCheckpoint) -> None:
         pending = self.pending_checkpoint(scope)
-        if pending is None or replace(checkpoint, revision=pending.revision) != pending:
+        if pending is None:
             raise ContextStateError("Saved context checkpoint does not match current context")
+        _validate_saved_checkpoint(pending, checkpoint)
         self._saved = checkpoint
 
     def measure_pressure(
@@ -206,24 +263,6 @@ class AgentContextManager:
         if measurement is not None:
             self._token_measurement = measurement
 
-    def _mask_next(self, boundary: int) -> bool:
-        if self._messages is None:
-            return False
-        cursor = self._stale_mask_through
-        start = cursor[0] if cursor is not None else 0
-        for sequence in range(start, boundary):
-            message = self._messages[sequence]
-            if message.role != "user":
-                continue
-            for index, block in enumerate(message.content):
-                if block.get("type") != "tool_result" or (
-                    cursor is not None and (sequence, index) <= cursor
-                ):
-                    continue
-                block["content"] = stale_marker(sequence, block.get("is_error"))
-                self._stale_mask_through = sequence, index
-                return True
-        return False
 
 class ActiveContextManagers:
     """Keep one manager for each context scope in the current process."""
@@ -241,22 +280,9 @@ class ActiveContextManagers:
         self._by_scope[scope_id] = manager
 
 
-def _recent_start(
-    messages: list[ModelMessage], policy: ContextBudgetPolicy, estimator: TokenEstimator,
-) -> int:
-    count = len(messages)
-    by_count = max(0, count - policy.protected_recent_messages)
-    by_tokens, tokens = count, 0
-    if policy.protected_recent_tokens:
-        for index in range(count - 1, -1, -1):
-            tokens += estimator.estimate_text(compact_json(messages[index].as_dict()))
-            by_tokens = index
-            if tokens >= policy.protected_recent_tokens:
-                break
-    cutoff = min(by_count, by_tokens)
-    if 0 < cutoff < count and same_tool_round(messages[cutoff - 1], messages[cutoff]):
-        cutoff -= 1
-    return cutoff
+def _validate_saved_checkpoint(expected: ContextCheckpoint, saved: ContextCheckpoint) -> None:
+    if replace(saved, revision=expected.revision) != expected:
+        raise ContextStateError("Saved context checkpoint does not match current context")
 
 
 def _validate_checkpoint(checkpoint: ContextCheckpoint, count: int) -> None:
@@ -269,9 +295,6 @@ def _validate_checkpoint(checkpoint: ContextCheckpoint, count: int) -> None:
         and checkpoint.max_tool_result_tokens > 0
     ):
         raise ContextStateError("Context checkpoint contains invalid metadata")
-    cursor = checkpoint.stale_mask_through
-    if cursor is not None and (
-        len(cursor) != 2 or any(type(value) is not int for value in cursor)
-        or not 0 <= cursor[0] < checkpoint.source_message_count or cursor[1] < 0
-    ):
-        raise ContextStateError("Context checkpoint contains an invalid stale mask cursor")
+    compaction = checkpoint.compaction
+    if compaction is not None and compaction.handoff_at > checkpoint.source_message_count:
+        raise ContextStateError("Handoff position exceeds the checkpoint transcript boundary")

@@ -32,7 +32,6 @@ def test_defaults_and_config_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert settings.context.context_window_tokens == 224_000
     assert settings.context.reserved_output_tokens == 16_384
     assert settings.context.pressure_trigger_ratio == 0.8
-    assert settings.context.pressure_target_ratio == 0.5
     assert settings.approval_mode is ApprovalMode.ALWAYS_ASK
     assert settings.max_model_requests == 4
 
@@ -58,8 +57,6 @@ context_window_tokens = 32768
     assert settings.context.reserved_output_tokens == 4096
     assert settings.context.hard_input_tokens == 28672
     assert settings.context.pressure_trigger_ratio == defaults.pressure_trigger_ratio
-    assert settings.context.pressure_target_ratio == defaults.pressure_target_ratio
-    assert settings.context.protected_recent_messages == defaults.protected_recent_messages
     assert settings.context.max_tool_result_tokens == defaults.max_tool_result_tokens
 
 

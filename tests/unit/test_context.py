@@ -10,9 +10,10 @@ from keyline_agent.context import (
 )
 from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.protocol import ModelMessage
+from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.state import Dependency, DependencyKind, Run, Session
 from keyline_agent.tools import TEXT_WAIT_TOOL
-from tests.history_support import ingest
+from tests.history_support import ingest, run_async
 
 
 def _session_run(tmp_path: Path) -> tuple[Session, Run]:
@@ -69,15 +70,18 @@ def test_build_renders_current_plan(tmp_path: Path) -> None:
     assert state["plan"] == ["Inspect the implementation", "Run focused tests"]
 
 
-def test_tool_protocol_notes_follow_visible_tools_and_agent_instructions(
+@run_async
+async def test_tool_protocol_notes_follow_visible_tools_and_agent_instructions(
     tmp_path: Path,
 ) -> None:
     session, run = _session_run(tmp_path)
     manager = AgentContextManager()
-    context = manager.prepare(
+    model = ScriptedModel([])
+    context = await manager.prepare(
         session,
         run,
         (TEXT_WAIT_TOOL,),
+        model=model,
         instructions="Review the patch for regressions.",
     )
 
@@ -89,22 +93,25 @@ def test_tool_protocol_notes_follow_visible_tools_and_agent_instructions(
 
     other_session, other_run = _session_run(tmp_path / "other")
     with pytest.raises(ContextStateError, match="belongs to scope"):
-        manager.prepare(
+        await manager.prepare(
             other_session,
             other_run,
             (),
+            model=model,
             instructions="Explore the repository structure.",
         )
     other_manager = AgentContextManager(scope_id=other_run.context_scope_id)
-    other = other_manager.prepare(
+    other = await other_manager.prepare(
         other_session,
         other_run,
         (),
+        model=model,
         instructions="Explore the repository structure.",
     )
     assert "Explore the repository structure." in other.system_prompt
     assert "Review the patch" not in other.system_prompt
     assert "wait_for_text" not in other.system_prompt
+    assert model.contexts == []
     assert manager.build(
         session, run, (TEXT_WAIT_TOOL,),
         instructions="Review the patch for regressions.",

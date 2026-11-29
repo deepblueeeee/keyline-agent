@@ -6,6 +6,7 @@ import pytest
 
 from keyline_agent.context import ContextCheckpoint
 from keyline_agent.context.budget import ContextTokenMeasurement
+from keyline_agent.context.state import ContextCompaction, Handoff
 from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.runtime.persistence import RunStore
 from keyline_agent.runtime.state import (
@@ -180,7 +181,7 @@ def test_context_checkpoint_is_small_separate_metadata_with_revision_cas(
         ).fetchone()[0]
     assert "需要用户决定" not in snapshot
     assert set(json.loads(snapshot)) == {
-        "source_message_count", "stale_mask_through", "max_tool_result_tokens", "token_measurement",
+        "source_message_count", "compaction", "max_tool_result_tokens", "token_measurement",
     }
     with pytest.raises(StorageError, match="revision is stale"):
         store.save_context_checkpoint(run.context_scope_id, checkpoint)
@@ -202,6 +203,45 @@ def test_context_checkpoint_is_small_separate_metadata_with_revision_cas(
         )
     with pytest.raises(StorageError, match="checkpoint fields are invalid"):
         store.load_context_checkpoint(run.context_scope_id)
+
+
+def test_checkpoint_distinguishes_old_format_from_missing_compaction(tmp_path: Path) -> None:
+    store = SQLiteStateStore(tmp_path / "keyline.db")
+    session = Session(workspace=tmp_path)
+    store.create_session(session)
+    run, messages = _waiting_run(session)
+    transcript = store.create_run(session, run, tuple(messages))
+    saved = store.save_context_checkpoint(
+        run.context_scope_id,
+        ContextCheckpoint(
+            source_message_count=len(transcript),
+            compaction=ContextCompaction(
+                "Historical record", Handoff("Choose a color", "", "Waiting", "", "", "", "", ""),
+                1, len(transcript),
+            ),
+        ),
+    )
+    with sqlite3.connect(store.database_path) as connection:
+        snapshot = connection.execute("SELECT snapshot_json FROM context_checkpoints").fetchone()[0]
+        incomplete = json.loads(snapshot)
+        del incomplete["compaction"]
+        connection.execute(
+            "UPDATE context_checkpoints SET snapshot_json = ?", (json.dumps(incomplete),),
+        )
+
+    with pytest.raises(StorageError, match="checkpoint fields are invalid"):
+        store.load_context_checkpoint(run.context_scope_id)
+    assert tuple(store.read_messages(run.context_scope_id)) == transcript
+
+    legacy = {**incomplete, "stale_mask_through": [2, 0]}
+    with sqlite3.connect(store.database_path) as connection:
+        connection.execute(
+            "UPDATE context_checkpoints SET snapshot_json = ?", (json.dumps(legacy),),
+        )
+    assert store.load_context_checkpoint(run.context_scope_id) == ContextCheckpoint(
+        source_message_count=len(transcript), revision=saved.revision,
+    )
+    assert tuple(store.read_messages(run.context_scope_id)) == transcript
 
 
 def test_migration_discards_derived_checkpoint_and_preserves_transcript(tmp_path: Path) -> None:

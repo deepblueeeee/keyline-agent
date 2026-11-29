@@ -88,7 +88,7 @@ def measure_model_context(
 ) -> int:
     """Use measured history, estimating only new messages and header changes.
 
-    Masking, projection changes or semantic compression invalidate the prefix;
+    Projection changes or compaction invalidate the prefix;
     the resulting context is estimated until the next response recalibrates it.
     """
     if (
@@ -136,8 +136,6 @@ class ContextBudgetPolicy:
     context_window_tokens: int = 224_000
     reserved_output_tokens: int = 16_384
     pressure_trigger_ratio: float = 0.80
-    pressure_target_ratio: float = 0.50
-    protected_recent_messages: int = 8
     protected_recent_tokens: int = 16_000
     max_tool_result_tokens: int = 16_000
 
@@ -148,10 +146,6 @@ class ContextBudgetPolicy:
     @property
     def pressure_trigger_tokens(self) -> int:
         return int(self.hard_input_tokens * self.pressure_trigger_ratio)
-
-    @property
-    def pressure_target_tokens(self) -> int:
-        return int(self.hard_input_tokens * self.pressure_target_ratio)
 
 
 def compact_json(value: Any) -> str:

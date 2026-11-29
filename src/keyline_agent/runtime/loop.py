@@ -191,32 +191,31 @@ def _sync_context(
     context_manager.ingest_messages(scope, store.read_messages(run.context_scope_id, start, end))
 
 
-def _prepare_model_context(
+async def _prepare_model_context(
     session: Session,
     run: Run,
+    model: ModelAdapter,
     tools: tuple[ToolDefinition, ...],
     instructions: str,
     store: RunStore,
     context_manager: AgentContextManager,
     workspace: Path,
 ) -> ModelContext:
-    """Prepare a view and durably save only newly reduced projection state."""
+    """Prepare the next request and persist any accepted compaction before using it."""
     scope = store.load_context_scope(run.context_scope_id)
     if not scope.is_tail(run):
         raise AgentLoopError("Only the context scope tail run can make model requests")
-    try:
-        return context_manager.prepare(
-            session,
-            run,
-            tools,
-            instructions=instructions,
-            workspace=workspace,
-        )
-    finally:
-        checkpoint = context_manager.pending_checkpoint(scope)
-        if checkpoint is not None:
-            saved = store.save_context_checkpoint(run.context_scope_id, checkpoint)
-            context_manager.checkpoint_saved(scope, saved)
+    return await context_manager.prepare(
+        session,
+        run,
+        tools,
+        model=model,
+        instructions=instructions,
+        workspace=workspace,
+        save_checkpoint=lambda checkpoint: store.save_context_checkpoint(
+            run.context_scope_id, checkpoint,
+        ),
+    )
 
 
 def _checkpoint(
@@ -349,8 +348,8 @@ async def _run_turns(
         try:
             limit = f"/{run.max_steps}" if run.max_steps else ""
             emit(f"Model turn {run.model_turns + 1}{limit}")
-            context = _prepare_model_context(
-                session, run, definitions, agent_spec.instructions, store, context_manager,
+            context = await _prepare_model_context(
+                session, run, model, definitions, agent_spec.instructions, store, context_manager,
                 workspace,
             )
             turn = await model.complete(context, definitions)

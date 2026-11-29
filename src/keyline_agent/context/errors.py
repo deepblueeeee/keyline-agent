@@ -8,4 +8,4 @@ class ContextStateError(KeylineError):
 
 
 class ContextPressureError(Exception):
-    """The model input remains above its hard context limit."""
+    """Context pressure cannot be resolved with a usable compaction."""

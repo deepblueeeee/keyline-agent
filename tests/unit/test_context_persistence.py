@@ -12,6 +12,7 @@ from keyline_agent.context import (
     ContextStateError,
 )
 from keyline_agent.context.manager import AgentContextManager
+from keyline_agent.context.state import ContextCompaction, Handoff, TextRetention
 from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.runtime.state import Run, Session
 from tests.history_support import fresh_store, history
@@ -53,10 +54,7 @@ def test_restore_streams_the_transcript_and_appended_suffix(
         reads.append((start, end))
         yield from store.read_messages(run.context_scope_id, start, end)
 
-    manager = AgentContextManager(
-        ContextBudgetPolicy(protected_recent_messages=1, protected_recent_tokens=0),
-        Characters(),
-    )
+    manager = AgentContextManager(estimator=Characters())
     manager.restore(session.context_scope, saved, store.message_count(run.context_scope_id), read)
 
     context = manager.build(session, run)
@@ -64,67 +62,6 @@ def test_restore_streams_the_transcript_and_appended_suffix(
     assert context.messages == tuple(history(store, session))
     assert manager.message_count(session.context_scope) == 7
     assert manager.pending_checkpoint(session.context_scope) is None
-
-
-def test_masking_checkpoint_restores_identical_view_without_changing_raw_history(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("KEYLINE_HOME", str(tmp_path / "keyline-agent-home"))
-    session = Session(workspace=tmp_path)
-    run = Run(goal="inspect", session_id=session.session_id, agent_spec_id="test")
-    store = fresh_store(tmp_path, session)
-    messages = (
-        ModelMessage(
-            "assistant",
-            ({"type": "tool_use", "id": "read", "name": "read_file", "input": {}},),
-            run.run_id,
-        ),
-        ModelMessage(
-            "user",
-            (
-                {
-                    "type": "tool_result",
-                    "tool_use_id": "read",
-                    "content": "large durable result " * 100,
-                    "is_error": False,
-                },
-            ),
-            run.run_id,
-        ),
-        ModelMessage("user", ({"type": "text", "text": "recent"},), run.run_id),
-    )
-    appended = store.create_run(session, run, messages)
-    policy = ContextBudgetPolicy(
-        context_window_tokens=10_000,
-        reserved_output_tokens=0,
-        pressure_trigger_ratio=0.05,
-        pressure_target_ratio=0.025,
-        protected_recent_messages=1,
-        protected_recent_tokens=0,
-        max_tool_result_tokens=600,
-    )
-    manager = AgentContextManager(policy, Characters())
-    manager.ingest_messages(session.context_scope, appended)
-    manager.prepare(session, run, (), instructions="")
-    pending = manager.pending_checkpoint(session.context_scope)
-    assert pending is not None
-    saved = store.save_context_checkpoint(run.context_scope_id, pending)
-    manager.checkpoint_saved(session.context_scope, saved)
-
-    restored = AgentContextManager(policy, Characters())
-    restored.restore(
-        session.context_scope,
-        store.load_context_checkpoint(run.context_scope_id),
-        store.message_count(run.context_scope_id),
-        lambda start, end: store.read_messages(run.context_scope_id, start, end),
-    )
-
-    assert restored.build(session, run) == manager.build(session, run)
-    assert restored.pending_checkpoint(session.context_scope) is None
-    assert "stale tool result masked" in restored.build(session, run).messages[1].content[0][
-        "content"
-    ]
-    assert "large durable result" in history(store, session)[1].content[0]["content"]
 
 
 def test_restore_rebuilds_externalized_result_and_reuses_its_path(
@@ -183,8 +120,19 @@ def test_restore_rebuilds_externalized_result_and_reuses_its_path(
     "checkpoint",
     (
         ContextCheckpoint(source_message_count=4),
-        ContextCheckpoint(source_message_count=3, stale_mask_through=(1, 0)),
-        ContextCheckpoint(source_message_count=3, stale_mask_through=(3, 0)),
+        ContextCheckpoint(
+            source_message_count=3,
+            compaction=ContextCompaction(
+                "memory", Handoff("objective", "", "state", "", "", "", "", ""), 0, 4,
+            ),
+        ),
+        ContextCheckpoint(
+            source_message_count=3,
+            compaction=ContextCompaction(
+                "memory", Handoff("objective", "", "state", "", "", "", "", ""), 1, 3,
+                TextRetention(10, 10),
+            ),
+        ),
     ),
 )
 def test_restore_rejects_incompatible_or_invalid_metadata(
@@ -203,3 +151,48 @@ def test_restore_rejects_incompatible_or_invalid_metadata(
             store.message_count(run.context_scope_id),
             lambda start, end: store.read_messages(run.context_scope_id, start, end),
         )
+
+
+@pytest.mark.parametrize("pending_tool", [True, False], ids=["pending-call", "orphan-result"])
+def test_restore_checks_tool_round_after_saved_handoff(tmp_path: Path, pending_tool: bool) -> None:
+    session = Session(workspace=tmp_path)
+    run = Run(goal="inspect", session_id=session.session_id, agent_spec_id="test")
+    store = fresh_store(tmp_path, session)
+    call = ModelMessage(
+        "assistant", ({"type": "tool_use", "id": "read", "name": "read", "input": {}},),
+        run.run_id,
+    )
+    messages = (*_messages(run, 1), call)
+    anchor = 1
+    if not pending_tool:
+        messages = (*messages, ModelMessage(
+            "user", ({"type": "tool_result", "tool_use_id": "read", "content": "data"},),
+            run.run_id,
+        ))
+        anchor = 2
+    transcript = store.create_run(session, run, messages)
+    saved = store.save_context_checkpoint(
+        run.context_scope_id,
+        ContextCheckpoint(
+            source_message_count=len(transcript),
+            compaction=ContextCompaction(
+                "memory", Handoff("objective", "", "state", "", "", "", "", ""), anchor, anchor,
+            ),
+        ),
+    )
+    manager = AgentContextManager()
+    def restore() -> None:
+        manager.restore(
+            session.context_scope, saved, len(transcript),
+            lambda start, end: store.read_messages(run.context_scope_id, start, end),
+        )
+
+    if pending_tool:
+        restore()
+        assert manager.build(session, run).messages[-1] == call
+        assert manager.message_count(session.context_scope) == len(transcript)
+    else:
+        with pytest.raises(ContextStateError, match="Invalid compacted history"):
+            restore()
+        assert not manager.is_initialized(session.context_scope)
+    assert tuple(store.read_messages(run.context_scope_id)) == transcript

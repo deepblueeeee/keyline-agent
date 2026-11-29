@@ -79,9 +79,7 @@ def load_runtime_settings(*, model_override: str | None = None) -> RuntimeSettin
         context_window_tokens=context_window_tokens,
         reserved_output_tokens=provider.max_tokens,
     )
-    if policy.pressure_target_tokens <= 0 or (
-        policy.pressure_target_tokens >= policy.pressure_trigger_tokens
-    ):
+    if policy.pressure_trigger_tokens <= 0:
         raise KeylineError("Model token limits leave too little context input budget")
     return RuntimeSettings(
         provider=provider, context=policy, approval_mode=mode,
