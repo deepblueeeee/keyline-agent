@@ -6,163 +6,198 @@ import argparse
 import asyncio
 import json
 from collections import Counter
-from contextlib import suppress
+from dataclasses import asdict
 from hashlib import sha256
 from pathlib import Path
 from statistics import mean
+from tempfile import TemporaryDirectory
 from typing import Any
 
 from keyline_agent.config.provider import DeepSeekConfig, read_deepseek_api_key
-from keyline_agent.context.budget import Utf8TokenEstimator, compact_json
+from keyline_agent.context.budget import ContextBudgetPolicy, compact_json
+from keyline_agent.context.compaction import CompactionResult
+from keyline_agent.context.errors import ContextPressureError
 from keyline_agent.context.state import SequencedMessage
 from keyline_agent.models.base import ModelAdapter, close_model
 from keyline_agent.models.deepseek_anthropic import DeepSeekAnthropicModel
 from keyline_agent.models.errors import ModelProtocolError, ModelProviderError
-from keyline_agent.models.protocol import ModelMessage, same_tool_round
+from keyline_agent.models.protocol import ModelMessage, ModelTurn
+from keyline_agent.runtime.state import Run, Session
 
 from .judge import check_judge_input, judge_json
+from .ledger import (
+    COMPACTION_FORMAT,
+    BudgetedModel,
+    CapturedContextManager,
+    read_records,
+    trial_state,
+)
 
 SAMPLES = Path(__file__).with_name("compaction_samples.json")
 RUBRIC = Path(__file__).with_name("compaction_prompt.txt")
 RECALL = {"preserved": 1, "partial": 0.5, "missing": 0, "incorrect": 0}
 
 
-def read_records(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+UNSCORED_FACT_STATUSES = {"retained_outside_summary", "outside_capture", "boundary_split"}
+HISTORICAL_CAPTURE = "Historical compaction capture. Use its archived evaluator or saved report."
 
 
 async def generate(
     sample: dict[str, Any], model: ModelAdapter, artifact: Path, *, model_name: str | None = None,
 ) -> dict[str, Any]:
-    from keyline_agent.context.condenser import LLMHistoryCondenser
-
-    from .swebench_run import BudgetedModel
-
-    history = tuple(
-        SequencedMessage(i, ModelMessage(message["role"], tuple(message["content"])))
-        for i, message in enumerate(sample["messages"])
-    )
+    """Run the real preparation path with a fixed recent-token budget on a public fixture."""
     artifact.touch(mode=0o600, exist_ok=False)
-    condenser = LLMHistoryCondenser(BudgetedModel(model, artifact, 1, model_name=model_name))
-    with suppress(ModelProtocolError, ModelProviderError):
-        # The original request, result, and usage remain available in the ledger.
-        await condenser.compact_raw((), history[: sample["target_count"]])
-    (record,) = read_records(artifact)
-    record.update(
-        sample=sample["id"],
-        facts=sample["facts"],
-        protected=sample["messages"][sample["target_count"] :],
+    observer = BudgetedModel(model, artifact, 1, model_name=model_name)
+    policy = ContextBudgetPolicy(
+        reserved_output_tokens=2048,
+        pressure_trigger_ratio=0,
+        protected_recent_tokens=sample["protected_recent_tokens"],
     )
+    session = Session(workspace=Path("/testbed"))
+    run = Run(
+        goal=sample["messages"][0]["content"][0]["text"],
+        session_id=session.session_id,
+        agent_spec_id="eval-compaction",
+    )
+    manager = CapturedContextManager(policy, observer)
+    with (
+        TemporaryDirectory(prefix="keyline-compaction-") as directory,
+        trial_state(Path(directory)),
+    ):
+        manager.ingest_messages(session.context_scope, (
+            SequencedMessage(
+                i, ModelMessage(message["role"], tuple(message["content"]), run.run_id),
+            )
+            for i, message in enumerate(sample["messages"])
+        ))
+        try:
+            await manager.prepare(
+                session, run, (), model=observer, instructions="Continue the recorded coding task.",
+            )
+        except (ContextPressureError, ModelProtocolError, ModelProviderError):
+            if observer.requests == 0:
+                raise
+    (record,) = read_records(artifact)
+    record.update(sample=sample["id"], facts=sample["facts"],
+                  protected_recent_tokens=policy.protected_recent_tokens)
     artifact.write_text(compact_json(record) + "\n", encoding="utf-8")
     return record
 
 
-def covered_input(source: dict[str, Any], episodes: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Validate the claimed span before comparing the replaced input and output."""
-    target = source.get("target")
-    if target is None:
-        original = source["episodes"]
-        bounds = [
-            original[0]["source_range"]["start_sequence"],
-            original[-1]["source_range"]["end_sequence"],
-        ]
-        if (
-            len(episodes) != 1
-            or [episodes[0][f"{edge}_sequence"] for edge in ("start", "end")] != bounds
-        ):
-            raise ValueError("Rollup output must cover its entire input")
-        return original
-    end = target[0]["sequence"] - 1
-    for episode in episodes:
-        start, stop = episode["start_sequence"], episode["end_sequence"]
-        if (
-            type(start) is not int
-            or type(stop) is not int
-            or not end + 1 == start <= stop <= target[-1]["sequence"]
-        ):
-            raise ValueError("Compaction output does not cover a contiguous target prefix")
-        end = stop
-    replaced = [row for row in target if row["sequence"] <= end]
-    endpoints = {episode["end_sequence"] for episode in episodes}
-    for previous, following in zip(replaced, target[1:], strict=False):
-        if previous["sequence"] in endpoints:
-            pair = [
-                ModelMessage(row["message"]["role"], tuple(row["message"]["content"]))
-                for row in (previous, following)
-            ]
-            if same_tool_round(*pair):
-                raise ValueError("Compaction output splits a tool round")
-    return replaced
+def _consistency(response: Any) -> dict[str, Any] | None:
+    if (
+        isinstance(response, dict)
+        and type(response.get("score")) is int
+        and 0 <= response["score"] <= 2
+        and isinstance(response.get("reason"), str)
+        and response["reason"].strip()
+        and isinstance(response.get("errors"), list)
+        and all(isinstance(item, str) and item.strip() for item in response["errors"])
+        and (response["score"] == 2) == (not response["errors"])
+    ):
+        return response
+    return None
 
 
-def _tokens(value: Any) -> int:
-    return Utf8TokenEstimator().estimate_text(compact_json(value)) if value else 0
+def _fact_scope(fact: dict[str, Any], source: dict[str, Any]) -> str | None:
+    offsets = source["transcript_offsets"]
+    first = offsets["messages_to_compress_start"]
+    retained_from = offsets["retained_messages_start"]
+    end = max(
+        first + len(source["messages_to_compress"]),
+        retained_from + len(source["retained_messages"]),
+    )
+    if not first <= fact["sequence"] < end:
+        return "outside_capture"
+    if fact["sequence"] >= first + len(source["messages_to_compress"]):
+        return "retained_outside_summary"
+    if fact["sequence"] == retained_from:
+        literal = fact.get("literal")
+        if literal:
+            removed = literal in compact_json(source["messages_to_compress"][-1])
+            retained = literal in compact_json(source["retained_messages"][0])
+            if removed != retained:
+                return None if removed else "retained_outside_summary"
+        return "boundary_split"
+    return None
 
 
 async def score_record(
     record: dict[str, Any], model: ModelAdapter | None, key: str = ""
 ) -> dict[str, Any]:
     event = record["compaction"]
+    if event.get("format") != COMPACTION_FORMAT:
+        raise ValueError(HISTORICAL_CAPTURE)
     result: dict[str, Any] = {
         "request": record["request"],
         "sample": record.get("sample"),
+        "format": COMPACTION_FORMAT,
         "status": "unscored",
+        "runtime_outcome": event.get("outcome"),
+        "runtime_error": event.get("runtime_error"),
         "compaction": {"requests": 1, "usage": record["usage"], "seconds": event["seconds"]},
         "judge": {"requests": 0, "usage": None},
         "recall": None,
         "factual_consistency": None,
+        "handoff_consistency": None,
         "compression": None,
     }
-    try:
-        episodes = json.loads(event["output"])["episodes"]
-        if not isinstance(episodes, list):
-            raise ValueError("Expected an array of episodes")
-        if episodes == []:
-            return {**result, "status": "declined"}
-        for row in episodes:
-            if (
-                not isinstance(row["title"], str)
-                or not isinstance(row["summary"], str)
-                or not row["title"].strip()
-                or not row["summary"].strip()
-            ):
-                raise ValueError("Invalid compaction episode")
-        original = covered_input(event["input"], episodes)
-    except (KeyError, IndexError, TypeError, ValueError):
-        return {**result, "status": "invalid_or_failed", "error": record.get("error")}
+    before = event.get("before_input_estimate")
+    after = event.get("after_input_estimate")
+    if before is not None:
+        result["compression"] = {
+            "scope": "active model input",
+            "token_counter": "estimate_model_context/ceil(utf8_bytes/3)",
+            "original_tokens": before,
+            "compacted_tokens": after,
+            "ratio": before / after if after else None,
+            "reduction_rate": 1 - after / before if after is not None and before else None,
+        }
 
-    before, after = _tokens(original), _tokens(episodes)
-    remaining = event["input"].get("target", [])[len(original) :]
-    result["compression"] = {
-        "scope": "replaced payload only",
-        "token_counter": "ceil(utf8_bytes/3)",
-        "original_tokens": before,
-        "compacted_tokens": after,
-        "ratio": before / after,
-        "reduction_rate": 1 - after / before,
-        "uncompacted_target_tokens": _tokens(remaining),
-        "protected_tokens": _tokens(record["protected"]) if "protected" in record else None,
-        "complete_context_tokens": None,
-    }
-    result["source_ranges"] = [[row["start_sequence"], row["end_sequence"]] for row in episodes]
-    end = episodes[-1]["end_sequence"]
-    facts = [dict(fact, status=None) for fact in record.get("facts", [])]
-    summary = "\n".join(f"{row['title']}\n{row['summary']}" for row in episodes)
+    output = event.get("output")
+    if output is None:
+        return {**result, "status": "invalid_or_failed",
+                "error": event.get("response_error") or record.get("error")}
+    try:
+        parsed = CompactionResult.from_turn(ModelTurn(
+            ({"type": "text", "text": compact_json(output)},), stop_reason="end_turn",
+        ))
+    except ContextPressureError as exc:
+        return {**result, "status": "invalid_or_failed", "error": str(exc)}
+    source = event["input"]
+    first = source["transcript_offsets"]["messages_to_compress_start"]
+    original = [
+        {"sequence": sequence, "message": message}
+        for sequence, message in enumerate(source["messages_to_compress"], first)
+    ]
+    result["source_ranges"] = [[first, first + len(original) - 1]] if original else []
+    result["retained_from"] = source["transcript_offsets"]["retained_messages_start"]
+    facts = [dict(fact, status=_fact_scope(fact, source)) for fact in record.get("facts", [])]
+    summary = parsed.working_memory
     pending = []
     for fact in facts:
-        if fact["sequence"] > end:
-            fact["status"] = "retained_outside_summary"
-        elif literal := fact.get("literal"):
+        if fact["status"] is not None:
+            continue
+        if literal := fact.get("literal"):
             fact.update(status="preserved" if literal in summary else "missing", method="literal")
         else:
             pending.append(fact)
 
     if model is not None:
-        payload = {"original": original, "compacted": episodes, "key_items": pending}
-        if "target" in event["input"] and event["input"]["episodes"]:
-            payload["background"] = event["input"]["episodes"]
+        payload = {
+            "original": original,
+            "working_memory": summary,
+            "old_working_memory": source["old_working_memory"],
+            "key_items": pending,
+            "handoff": asdict(parsed.handoff),
+            "old_handoff": source["old_handoff"],
+            "retained_messages": source["retained_messages"],
+            "runtime_state": source["runtime_state"],
+            "transcript_offsets": source["transcript_offsets"],
+        }
         check_judge_input(json.dumps(payload, ensure_ascii=False), key)
-        response, usage, error = await judge_json(model, RUBRIC.read_text(), payload)
+        rubric = RUBRIC.read_text(encoding="utf-8")
+        response, usage, error = await judge_json(model, rubric, payload)
         response = response or {}
         result["judge"] = {"requests": 1, "usage": usage, "error": error}
         grades = response.get("recall")
@@ -175,19 +210,9 @@ async def score_record(
                 and grade["evidence"].strip()
             ):
                 fact.update(status=grade["status"], evidence=grade["evidence"], method="judge")
-        consistency = response.get("consistency")
-        if (
-            isinstance(consistency, dict)
-            and type(consistency.get("score")) is int
-            and 0 <= consistency["score"] <= 2
-            and isinstance(consistency.get("reason"), str)
-            and consistency["reason"].strip()
-            and isinstance(consistency.get("errors"), list)
-            and all(isinstance(item, str) and item.strip() for item in consistency["errors"])
-            and (consistency["score"] == 2) == (not consistency["errors"])
-        ):
-            result["factual_consistency"] = consistency
-    eligible = [fact for fact in facts if fact["status"] != "retained_outside_summary"]
+        result["factual_consistency"] = _consistency(response.get("consistency"))
+        result["handoff_consistency"] = _consistency(response.get("handoff_consistency"))
+    eligible = [fact for fact in facts if fact["status"] not in UNSCORED_FACT_STATUSES]
     scored = [RECALL[fact["status"]] for fact in eligible if fact["status"] in RECALL]
     result["recall"] = {
         "items": facts,
@@ -198,9 +223,10 @@ async def score_record(
         "complete_rate_among_scored": scored.count(1) / len(scored) if scored else None,
         "incorrect_ids": [fact["id"] for fact in eligible if fact["status"] == "incorrect"],
     }
-    if result["factual_consistency"] is not None and len(scored) == len(eligible):
+    consistency_grades = (result["factual_consistency"], result["handoff_consistency"])
+    if all(grade is not None for grade in consistency_grades) and len(scored) == len(eligible):
         result["status"] = "scored"
-    elif scored or result["factual_consistency"] is not None:
+    elif scored or any(grade is not None for grade in consistency_grades):
         result["status"] = "partially_scored"
     return result
 
@@ -231,13 +257,19 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         records = read_records(artifact) if artifact.is_file() or args.saved else []
 
     captures = [record for record in records if "compaction" in record]
+    if any(record["compaction"].get("format") != COMPACTION_FORMAT for record in captures):
+        raise ValueError(HISTORICAL_CAPTURE)
     agent = [record for record in records if record.get("purpose") == "agent"]
     usage: Counter[str] = Counter()
     for record in agent:
         usage.update(record["usage"] or {})
-    if captures and args.judge_model and not key:
+    if any(record["compaction"].get("output") is not None for record in captures):
+        judge_name = args.judge_model
+    else:
+        judge_name = None
+    if judge_name and not key:
         key = read_deepseek_api_key()
-    judge = connect(args.judge_model) if captures and args.judge_model else None
+    judge = connect(judge_name) if judge_name else None
     try:
         scored = [await score_record(record, judge, key) for record in captures]
     finally:
@@ -253,9 +285,9 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         "agent": {"requests": len(agent), "usage": dict(usage) or None}
         if generating or agent or captures
         else None,
-        "compaction_model": records[0].get("model") if records else None,
+        "compaction_model": (captures or records)[0].get("model") if records else None,
         "judge_model": args.judge_model,
-        "scope": "condenser inputs and proposals; runtime acceptance is not measured",
+        "scope": "Working Memory and Handoff proposals; runtime outcome reported separately",
     }
 
 
@@ -276,7 +308,10 @@ def main() -> None:
         parser.error("Model requests require --live")
     if args.output.exists() or args.output.is_symlink():
         parser.error(f"Output already exists: {args.output}. Choose a new --output path.")
-    result = asyncio.run(run(args))
+    try:
+        result = asyncio.run(run(args))
+    except ValueError as exc:
+        parser.error(str(exc))
     with args.output.open("x", encoding="utf-8") as stream:
         stream.write(json.dumps(result, ensure_ascii=False, indent=2) + "\n")
     print(args.output)

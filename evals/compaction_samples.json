@@ -1,7 +1,7 @@
 [
   {
     "id": "retry-triage",
-    "target_count": 8,
+    "protected_recent_tokens": 55,
     "messages": [
       {"role":"user","content":[{"type":"text","text":"Fix retries that exceed the 30 second delay cap in jobs/retry.py. Keep retry_delay(attempt, rng) as the public API. Keep changes within the retry package and its tests."}]},
       {"role":"assistant","content":[{"type":"tool_use","id":"read1","name":"read_file","input":{"path":"jobs/retry.py"}}]},
@@ -25,7 +25,7 @@
   },
   {
     "id": "cli-configuration",
-    "target_count": 5,
+    "protected_recent_tokens": 0,
     "messages": [
       {"role":"user","content":[{"type":"text","text":"Add a --profile flag to the exporter. Old invocations must keep the default output path and format."}]},
       {"role":"assistant","content":[{"type":"tool_use","id":"search1","name":"search_files","input":{"query":"resolve_config"}}]},
@@ -42,7 +42,7 @@
   },
   {
     "id": "migration-checkpoint",
-    "target_count": 5,
+    "protected_recent_tokens": 30,
     "messages": [
       {"role":"user","content":[{"type":"text","text":"Add nullable source_id to the event model. Defer any historical backfill to a separate review. Keep old databases readable."}]},
       {"role":"assistant","content":[{"type":"tool_use","id":"migration","name":"write_file","input":{"path":"migrations/0042_event_source.py","content":"operations = [AddField('event', 'source_id', nullable=True)]"}}]},
@@ -61,7 +61,7 @@
   },
   {
     "id": "cache-investigation",
-    "target_count": 5,
+    "protected_recent_tokens": 0,
     "messages": [
       {"role":"user","content":[{"type":"text","text":"Investigate stale dashboard totals. This is a read-only investigation. Find the invalidation gap and avoid a full cache flush."}]},
       {"role":"assistant","content":[{"type":"tool_use","id":"search","name":"run_shell","input":{"argv":["rg","dashboard_totals","src | head -30"]}}]},
@@ -78,7 +78,7 @@
   },
   {
     "id": "noisy-build",
-    "target_count": 4,
+    "protected_recent_tokens": 0,
     "messages": [
       {"role":"user","content":[{"type":"text","text":"Diagnose why the release builder mislabels a mixed result as green. Keep artifacts generated for all targets. Report the failing target and next check."}]},
       {"role":"assistant","content":[{"type":"tool_use","id":"build","name":"run_shell","input":{"argv":["python","tools/build_release.py","--all-targets"]}}]},
@@ -95,7 +95,7 @@
   },
   {
     "id": "review-handoff-history",
-    "target_count": 6,
+    "protected_recent_tokens": 46,
     "messages": [
       {"role":"user","content":[{"type":"text","text":"Review a proposed timeout fix. Only change the client timer if evidence supports it. The protocol retry policy is frozen during this release."}]},
       {"role":"assistant","content":[{"type":"text","text":"Initial suspect: the client resets the timer between retries. I will check the trace before recommending a change."}]},

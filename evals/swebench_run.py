@@ -26,24 +26,22 @@ from swebench.harness.utils import load_swebench_dataset
 from keyline_agent.config.provider import DeepSeekConfig, read_deepseek_api_key
 from keyline_agent.context.budget import ContextBudgetPolicy
 from keyline_agent.context.errors import ContextPressureError
+from keyline_agent.context.state import ContextCheckpoint
 from keyline_agent.errors import KeylineError
-from keyline_agent.models.base import ModelAdapter, ToolDefinition, close_model
+from keyline_agent.models.base import ModelAdapter, close_model
 from keyline_agent.models.deepseek_anthropic import DeepSeekAnthropicModel
-from keyline_agent.models.errors import ModelProviderError
-from keyline_agent.models.protocol import ModelContext, ModelTurn
 from keyline_agent.runtime.agents import AgentSpec, main_agent_spec
 from keyline_agent.runtime.loop import start_run
-from keyline_agent.runtime.progress import current_run
 from keyline_agent.runtime.state import RunStatus, Session
 from keyline_agent.storage.sqlite import SQLiteStateStore
 from keyline_agent.tools.files import file_tool_bindings
 from keyline_agent.tools.registry import ToolRegistry
 from keyline_agent.tools.shell import process_tool_bindings
 
+from .ledger import BudgetedModel, CapturedContextManager, read_records, trial_state
 from .swebench import dataset_snapshot, evaluate
 from .swebench_workspace import COMMAND_TIMEOUT_SECONDS, DockerWorkspace
 from .tasks import DEFAULT_DATASET, Task, load_tasks, select_tasks
-from .tool_observations import visible_context
 
 MAX_OUTPUT_TOKENS = 8192
 MODEL_TIMEOUT_SECONDS = 45
@@ -55,66 +53,6 @@ class Budget:
     requests: int = 20
     steps: int = 16
     seconds: int = 480
-
-
-class BudgetedModel:
-    def __init__(
-        self, model: ModelAdapter, ledger: Path, request_limit: int, *,
-        run_id: str | None = None, model_name: str | None = None,
-    ) -> None:
-        self.model = model
-        self.ledger = ledger
-        self.request_limit = request_limit
-        self.run_id = run_id or uuid4().hex
-        self.model_name = model_name
-        self.requests = 0
-        self.responses_with_usage = 0
-        self.usage: Counter[str] = Counter()
-        self.recorded_tool_definitions = False
-
-    async def complete(self, context: ModelContext, tools: tuple[ToolDefinition, ...]) -> ModelTurn:
-        if self.requests >= self.request_limit:
-            raise ModelProviderError("Evaluation model request budget exhausted")
-        self.requests += 1
-        purpose = "compaction" if not context.goal and not tools else "agent"
-        record: dict[str, Any] = {
-            "run_id": self.run_id, "model": self.model_name,
-            "request": self.requests, "purpose": purpose, "usage": None,
-        }
-        started = monotonic()
-        if purpose == "compaction":
-            record["compaction"] = {
-                "input": json.loads(context.messages[0].content[0]["text"]),
-                "output": None,
-            }
-        try:
-            turn = await self.model.complete(context, tools)
-            if "compaction" in record and not turn.tool_calls and turn.stop_reason != "max_tokens":
-                record["compaction"]["output"] = turn.text
-            if (run := current_run()) is not None and context.goal and turn.tool_calls:
-                # The eval runner uses a single agent with a fixed tool registry.
-                if not self.recorded_tool_definitions:
-                    record["tool_definitions"] = [tool.as_anthropic() for tool in tools]
-                    self.recorded_tool_definitions = True
-                record["tool_decision"] = {
-                    "turn": run.model_turns + 1,
-                    "calls": [asdict(call) for call in turn.tool_calls],
-                    **visible_context(context),
-                }
-            if turn.usage is not None:
-                counts = asdict(turn.usage)
-                self.usage.update(counts)
-                self.responses_with_usage += 1
-                record["usage"] = counts
-            return turn
-        except (Exception, asyncio.CancelledError) as exc:
-            record["error"] = type(exc).__name__
-            raise
-        finally:
-            if "compaction" in record:
-                record["compaction"]["seconds"] = round(monotonic() - started, 3)
-            with self.ledger.open("a", encoding="utf-8") as stream:
-                stream.write(json.dumps(record) + "\n")
 
 
 def agent_setup(workspace: DockerWorkspace, model_name: str) -> tuple[ToolRegistry, AgentSpec]:
@@ -163,18 +101,26 @@ async def run_agent(
     directory: Path,
     budget: Budget,
 ) -> dict[str, Any]:
+    for name in ("state.db", "usage.jsonl", "workspace-memory"):
+        path = directory / name
+        if path.exists() or path.is_symlink():
+            raise ValueError("Evaluation agent requires fresh Trial state")
     registry, spec = agent_setup(workspace, model_name)
     store = SQLiteStateStore(directory / "state.db")
     session = Session(workspace.path)
-    store.create_session(session)
+    store.create_session(session, initial_checkpoint=ContextCheckpoint())
     run = session.context_scope.new_run(
         goal, sequence=1, model_name=model_name, max_steps=budget.steps, agent_spec_id=spec.spec_id
     )
     observed = BudgetedModel(
         model, directory / "usage.jsonl", budget.requests, run_id=run.run_id, model_name=model_name,
     )
+    context_manager = CapturedContextManager(spec.default_budget, observed)
     started = monotonic()
-    with (directory / "progress.log").open("w", encoding="utf-8", buffering=1) as log:
+    with (
+        trial_state(directory),
+        (directory / "progress.log").open("w", encoding="utf-8", buffering=1) as log,
+    ):
         try:
             async with asyncio.timeout(budget.seconds):
                 await start_run(
@@ -184,6 +130,7 @@ async def run_agent(
                     registry,
                     store=store,
                     agent_spec=spec,
+                    context_manager=context_manager,
                     emit=lambda text: print(text, file=log),
                 )
         except TimeoutError:
@@ -203,6 +150,7 @@ async def run_agent(
         for block in item.message.content
         if block["type"] == "tool_use"
     )
+    captures = read_records(observed.ledger) if observed.ledger.exists() else []
     return {
         "run_id": run.run_id,
         "status": run.status,
@@ -214,6 +162,9 @@ async def run_agent(
         "responses_with_usage": observed.responses_with_usage,
         "usage": dict(observed.usage) if observed.responses_with_usage else None,
         "tool_calls": dict(calls),
+        "compactions": dict(Counter(
+            capture["compaction"]["outcome"] for capture in captures if "compaction" in capture
+        )),
         "elapsed_seconds": round(monotonic() - started, 3),
     }
 

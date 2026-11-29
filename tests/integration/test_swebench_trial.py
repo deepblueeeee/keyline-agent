@@ -17,10 +17,14 @@ from swebench.harness.test_spec.test_spec import make_test_spec  # noqa: E402
 from swebench.harness.utils import load_swebench_dataset  # noqa: E402
 
 from evals import _swebench_tools, swebench, swebench_run, swebench_workspace  # noqa: E402
+from evals.ledger import COMPACTION_FORMAT, read_records, trial_state  # noqa: E402
+from evals.report import EFFICIENCY, build_report  # noqa: E402
 from evals.swebench import dataset_snapshot  # noqa: E402
 from evals.swebench_workspace import DockerWorkspace  # noqa: E402
 from evals.tasks import load_tasks  # noqa: E402
 from keyline_agent.artifacts import store_text_artifact  # noqa: E402
+from keyline_agent.context.budget import ContextBudgetPolicy  # noqa: E402
+from keyline_agent.memory.workspace import append_memory, read_memory  # noqa: E402
 from keyline_agent.models.errors import ModelProviderError  # noqa: E402
 from keyline_agent.models.protocol import (  # noqa: E402
     ModelContext,
@@ -29,8 +33,11 @@ from keyline_agent.models.protocol import (  # noqa: E402
     ToolCall,
 )
 from keyline_agent.models.scripted import ScriptedModel  # noqa: E402
+from keyline_agent.runtime.agents import main_agent_spec  # noqa: E402
 from keyline_agent.runtime.recovery import resume_run, update_paused_step_limit  # noqa: E402
 from keyline_agent.storage.sqlite import SQLiteStateStore  # noqa: E402
+from keyline_agent.tools.registry import ToolRegistry  # noqa: E402
+from tests.history_support import compaction_turn  # noqa: E402
 
 INSTANCE_ID = "sympy__sympy-20590"
 TASK = next(task for task in load_tasks() if task.instance_id == INSTANCE_ID)
@@ -309,6 +316,63 @@ def test_requests_are_capped_and_usage_is_written(tmp_path: Path) -> None:
     }
 
 
+def test_trial_records_committed_compaction_and_uses_fresh_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    workspace = Mock(path=checkout)
+    previous = tmp_path / "operator-state"
+    monkeypatch.setenv("KEYLINE_HOME", str(previous))
+    append_memory(checkout, "Operator-only memory")
+    spec = main_agent_spec("scripted", (), ContextBudgetPolicy(
+        context_window_tokens=14_000, reserved_output_tokens=500,
+        pressure_trigger_ratio=0.12, protected_recent_tokens=100,
+    ))
+    monkeypatch.setattr(swebench_run, "agent_setup", lambda *_: (ToolRegistry(), spec))
+    done = ModelTurn(
+        ({"type": "text", "text": "done"},), stop_reason="end_turn", usage=ModelUsage(70, 5, 0, 10),
+    )
+    for number in (1, 2):
+        trial = tmp_path / f"trial-{number}"
+        trial.mkdir()
+        model = ScriptedModel([compaction_turn("The old investigation is complete."), done])
+        stats = asyncio.run(swebench_run.run_agent(
+            workspace, "Recorded investigation " * 180, "scripted", model, trial, BUDGET,
+        ))
+        assert stats["status"] == "completed"
+        assert stats["model_requests"] == 2 and stats["model_turns"] == 1
+        assert stats["compactions"] == {"committed": 1}
+        compaction, agent = read_records(trial / "usage.jsonl")
+        assert [compaction["purpose"], agent["purpose"]] == ["compaction", "agent"]
+        event = compaction["compaction"]
+        assert event["format"] == COMPACTION_FORMAT and event["outcome"] == "committed"
+        assert event["before_input_estimate"] > event["after_input_estimate"] > 0
+        store = SQLiteStateStore(trial / "state.db")
+        run = store.load_run(stats["run_id"])
+        checkpoint = store.load_context_checkpoint(run.context_scope_id)
+        assert checkpoint is not None and checkpoint.compaction is not None
+        assert checkpoint.memory_snapshot == ""
+        assert not (trial / "workspace-memory").exists()
+        assert "Operator-only memory" not in repr(model.contexts)
+
+        report = trial / "result.json"
+        report.write_text(json.dumps({"instance_id": INSTANCE_ID, "agent": stats}))
+        metrics = build_report(report)["sections"][EFFICIENCY]
+        assert metrics["Compaction · committed"]["value"] == 1
+        assert metrics["Compaction · active input before (estimated tokens)"]["value"] == (
+            event["before_input_estimate"]
+        )
+        assert metrics["Agent run · output_tokens"]["value"] is None  # partial usage stays N/A
+        with pytest.raises(ValueError, match="fresh Trial state"):
+            asyncio.run(swebench_run.run_agent(
+                workspace, "repeat", "scripted", model, trial, BUDGET,
+            ))
+
+    assert os.environ["KEYLINE_HOME"] == str(previous)
+    assert read_memory(checkout) == "Operator-only memory\n"
+
+
 def test_eval_command_tools_advertise_and_enforce_the_same_timeout() -> None:
     workspace = DockerWorkspace(Mock(), "base", image="fixture-image")
     registry, _ = swebench_run.agent_setup(workspace, "scripted")
@@ -458,10 +522,11 @@ Path('/tmp/task1b-marker').write_text('container-local state')
                 restored.prepare(checkpoint=checkpoint)
                 restored_id = restored.container.id
                 registry, agent_spec = swebench_run.agent_setup(restored, "scripted")
-                asyncio.run(resume_run(
-                    session, run, ScriptedModel(turns[2:]), registry, store=store,
-                    agent_spec=agent_spec,
-                ))
+                with trial_state(tmp_path):
+                    asyncio.run(resume_run(
+                        session, run, ScriptedModel(turns[2:]), registry, store=store,
+                        agent_spec=agent_spec,
+                    ))
                 resumed = store.load_run(run.run_id)
                 assert resumed.status == "completed"
                 assert all(tool.result and tool.result.ok for tool in resumed.tool_runs)

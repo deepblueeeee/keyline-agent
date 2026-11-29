@@ -9,8 +9,9 @@ from typing import Any
 
 from keyline_agent.models.protocol import ModelUsage
 
-from .compaction import RECALL, read_records
+from .compaction import RECALL, UNSCORED_FACT_STATUSES
 from .cost import PRICE_DATE, estimate_deepseek_cost
+from .ledger import COMPACTION_FORMAT, read_records
 
 L1 = "L1 — Component Evaluation"
 L2 = "L2 — Regression Evaluation"
@@ -74,6 +75,8 @@ def trial_rows(batch: Row, path: Path | None) -> dict[str, Row]:
             "scope": settings, "resolved": official.get("resolved") if scored else None,
             "status": row.get("status"), "agent_status": agent.get("status"), "artifact": directory,
             "agent": agent, "elapsed_seconds": row.get("elapsed_seconds"),
+            "failure": {"stage": row.get("failed_stage"), "error": row.get("error"),
+                        "agent": agent.get("error")},
         }
     return trials
 
@@ -86,6 +89,7 @@ def build_report(
     sections: dict[str, Row] = {k: {} for k in (L1, L2, L3, EFFICIENCY)}
     trials = trial_rows(batch, batch_path)
     stages: dict[str, list[Row]] = defaultdict(list)
+    compaction_events: list[Row] = []
     runs, compact_scope, judge_scope = {}, {}, {}
     agents = []
 
@@ -93,12 +97,15 @@ def build_report(
         count = 1 if "purpose" in row else row.get("model_requests", row.get("requests"))
         raw = row.get("usage")
         usage = ModelUsage(**raw) if raw is not None else None
+        event = row.get("compaction", row)
+        if stage == "Compaction":
+            compaction_events.append(event)
         stages[stage].append({
             "requests": count, "usage": raw,
             "measured": row.get("responses_with_usage", 1 if count == 1 else None)
             if usage else 0 if count is not None else None,
             "cost": 0 if count == 0 else estimate_deepseek_cost(model or "", usage, peak=peak),
-            "seconds": 0 if count == 0 else row.get("compaction", row).get("seconds"),
+            "seconds": 0 if count == 0 else event.get("seconds"),
         })
 
     def add(section: str, name: str, value: Any, scope: Row | None = None,
@@ -215,7 +222,17 @@ def build_report(
             else:
                 record_usage("Agent", report.get("agent") or {}, model)
                 for sample in report["samples"]:
-                    record_usage("Compaction", sample["compaction"], model)
+                    record_usage("Compaction", {
+                        **sample["compaction"],
+                        "format": sample.get("format"),
+                        "outcome": sample.get("runtime_outcome"),
+                        "before_input_estimate": (sample.get("compression") or {}).get(
+                            "original_tokens"
+                        ),
+                        "after_input_estimate": (sample.get("compression") or {}).get(
+                            "compacted_tokens"
+                        ),
+                    }, model)
         for sample in report["samples"]:
             request = sample["request"]
             name = sample.get("sample") or linked or run_id
@@ -227,6 +244,8 @@ def build_report(
             source = json.dumps(inputs[request], sort_keys=True) if request in inputs else None
             basis = {"input": sha256(source.encode()).hexdigest() if source else None,
                      "model": model, "covered_ranges": sample.get("source_ranges")}
+            if sample.get("format") == COMPACTION_FORMAT:
+                basis.update(format=COMPACTION_FORMAT, retained_from=sample.get("retained_from"))
             recall = sample.get("recall") or {}
             fact = sample.get("factual_consistency") or {}
             ratio = sample.get("compression") or {}
@@ -236,7 +255,7 @@ def build_report(
                 [f["id"], sha256(f["fact"].encode()).hexdigest(), f.get("method", "unscored"),
                  f.get("status") in RECALL]
                 for f in recall.get("items", [])
-                if f.get("status") != "retained_outside_summary"
+                if f.get("status") not in UNSCORED_FACT_STATUSES
             ]
             judged = {**basis, "judge_config": config}
             if sample["judge"]["requests"]:
@@ -246,10 +265,15 @@ def build_report(
                 {**recall_scope, "scoring_coverage": facts},
                 recall.get("scored"), recall.get("eligible"))
             add(L1, f"Factual Consistency [{label}]", fact.get("score"), judged, int(bool(fact)), 1)
+            if sample.get("format") == COMPACTION_FORMAT:
+                handoff = sample.get("handoff_consistency") or {}
+                add(L1, f"Handoff Factual Consistency [{label}]", handoff.get("score"), judged,
+                    int(bool(handoff)), 1, runtime_outcome=sample.get("runtime_outcome"))
             token_scope = {**basis, "scope": ratio.get("scope")}
             token_scope["counter"] = ratio.get("token_counter")
             add(L1, f"Compression Ratio [{label}]", ratio.get("ratio"), token_scope,
-                int(bool(ratio)), 1, original_tokens=ratio.get("original_tokens"),
+                int(ratio.get("ratio") is not None), 1,
+                original_tokens=ratio.get("original_tokens"),
                 compacted_tokens=ratio.get("compacted_tokens"))
             if not linked:
                 compact_scope[label] = basis
@@ -279,6 +303,22 @@ def build_report(
             basis = {**scope, "pricing": pricing} if name.endswith("cost_usd") else scope
             used = coverage.get(name, measured)
             add(EFFICIENCY, f"{stage} · {name}", value, basis, used, requests)
+    observed = [
+        event for event in compaction_events
+        if event.get("format") == COMPACTION_FORMAT and event.get("outcome") is not None
+    ]
+    if observed:
+        count = None if stages["Unsplit"] else len(compaction_events)
+        complete = len(observed) == count
+        outcomes = Counter(event["outcome"] for event in observed)
+        for outcome in ("committed", "accepted", "rejected", "interrupted"):
+            add(EFFICIENCY, f"Compaction · {outcome}", outcomes[outcome] if complete else None,
+                run_scope, len(observed), count)
+        pairs = [event for event in observed if event.get("after_input_estimate") is not None]
+        for edge in ("before", "after"):
+            add(EFFICIENCY, f"Compaction · active input {edge} (estimated tokens)",
+                total([event.get(f"{edge}_input_estimate") for event in pairs]),
+                {**run_scope, "scope": "paired accepted or committed views"}, len(pairs), count)
     tool_calls = [sum(a["tool_calls"].values()) if "tool_calls" in a else None for a in agents]
     agent_seconds = total([a.get("elapsed_seconds") for a in agents])
     for name, value in {

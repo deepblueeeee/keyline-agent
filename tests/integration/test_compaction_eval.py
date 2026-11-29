@@ -8,8 +8,10 @@ from typing import Any
 import pytest
 
 from evals import compaction
+from evals.ledger import COMPACTION_FORMAT
 from keyline_agent.models.protocol import ModelTurn, ModelUsage
 from keyline_agent.models.scripted import ScriptedModel
+from tests.history_support import compaction_turn
 
 
 def response(value: dict[str, Any]) -> ModelTurn:
@@ -18,6 +20,10 @@ def response(value: dict[str, Any]) -> ModelTurn:
 
 def text(role: str, value: str) -> dict[str, Any]:
     return {"role": role, "content": [{"type": "text", "text": value}]}
+
+
+def output(memory: str) -> dict[str, Any]:
+    return json.loads(compaction_turn(memory).text)
 
 
 @pytest.mark.parametrize(
@@ -70,7 +76,6 @@ def test_compaction_recall_and_consistency_are_independent(
 ) -> None:
     sample = {
         "id": "fixture",
-        "target_count": 3,
         "messages": [
             text("user", "Update src/io.py, keep the API stable and add no dependencies."),
             text("assistant", "src/io.py is edited. Tests still need to run."),
@@ -100,15 +105,24 @@ def test_compaction_recall_and_consistency_are_independent(
         "purpose": "compaction",
         "usage": {"cache_read_tokens": 2},
         "facts": sample["facts"],
-        "protected": sample["messages"][3:],
         "compaction": {
-            "input": {"episodes": [], "target": [
-                {"sequence": sequence, "message": message}
-                for sequence, message in enumerate(sample["messages"][:3])
-            ]},
-            "output": json.dumps({"episodes": [{
-                "start_sequence": 0, "end_sequence": 1, "title": "I/O change", "summary": summary,
-            }]}),
+            "format": COMPACTION_FORMAT,
+            "input": {
+                "messages_to_compress": sample["messages"][:2],
+                "retained_messages": sample["messages"][2:],
+                "old_working_memory": None,
+                "old_handoff": None,
+                "runtime_state": {"goal": "Update src/io.py"},
+                "transcript_offsets": {
+                    "messages_to_compress_start": 0,
+                    "retained_messages_start": 2,
+                    "old_handoff_after_message": None,
+                },
+            },
+            "output": output(summary),
+            "outcome": "committed",
+            "before_input_estimate": 660,
+            "after_input_estimate": 530,
             "seconds": 0.5,
         },
     }
@@ -130,6 +144,9 @@ def test_compaction_recall_and_consistency_are_independent(
             "errors": errors,
         },
     }
+    judged["handoff_consistency"] = {
+        "score": 2, "reason": "Consistent with the current task.", "errors": [],
+    }
     judge = ScriptedModel([response(judged)])
     report = asyncio.run(compaction.score_record(raw, judge))
     assert judge.tool_sets == [()]
@@ -143,15 +160,17 @@ def test_compaction_recall_and_consistency_are_independent(
         "retained_outside_summary"
     ] * 2
     assert report["factual_consistency"]["score"] == accuracy
+    assert report["handoff_consistency"]["score"] == 2
+    assert payload["retained_messages"] == sample["messages"][2:]
+    assert payload["runtime_state"]["goal"] == "Update src/io.py"
     assert report["compaction"]["usage"]["cache_read_tokens"] == 2
     assert report["judge"]["usage"]["output_tokens"] == 5
     compression = report["compression"]
-    assert compression["uncompacted_target_tokens"] > 0 and compression["protected_tokens"] > 0
-    assert compression["ratio"] == compression["original_tokens"] / compression["compacted_tokens"]
-    assert compression["complete_context_tokens"] is None
+    assert compression["original_tokens"] == 660 and compression["compacted_tokens"] == 530
+    assert compression["ratio"] == 660 / 530
 
 
-def test_saved_rollup_and_missing_judge_grade(tmp_path: Path) -> None:
+def test_saved_rolling_compaction_and_missing_judge_grade(tmp_path: Path) -> None:
     artifact = tmp_path / "usage.jsonl"
     agent = {"run_id": "fixture", "purpose": "agent", "usage": None}
     archived = {
@@ -160,17 +179,22 @@ def test_saved_rollup_and_missing_judge_grade(tmp_path: Path) -> None:
         "purpose": "compaction",
         "usage": None,
         "compaction": {
-            "input": {"episodes": [
-                {"source_range": {"start_sequence": 0, "end_sequence": 2},
-                 "title": "Code", "summary": "Source changed."},
-                {"source_range": {"start_sequence": 3, "end_sequence": 5},
-                 "title": "Verification", "summary": "Tests pending."},
-            ]},
-            "output": json.dumps({"episodes": [{
-                "start_sequence": 0, "end_sequence": 5,
-                "title": "Done", "summary": "Tests pending.",
-            }]}),
+            "format": COMPACTION_FORMAT,
+            "input": {
+                "old_working_memory": "Source changed.",
+                "old_handoff": {"objective": "Finish the change."},
+                "messages_to_compress": [text("assistant", "Tests pending.")],
+                "retained_messages": [text("user", "Run them first.")],
+                "runtime_state": {"goal": "Verify the change"},
+                "transcript_offsets": {
+                    "messages_to_compress_start": 3,
+                    "retained_messages_start": 4,
+                    "old_handoff_after_message": 3,
+                },
+            },
+            "output": output("Source changed. Tests pending."),
             "seconds": 1,
+            "outcome": "committed",
         },
     }
     artifact.write_text("\n".join(map(json.dumps, (agent, archived))) + "\n")
@@ -180,7 +204,7 @@ def test_saved_rollup_and_missing_judge_grade(tmp_path: Path) -> None:
     assert report["run_id"] == agent["run_id"]
     (entry,) = report["samples"]
     assert entry["compaction"]["requests"] == 1
-    assert entry["source_ranges"] == [[0, 5]]
+    assert entry["source_ranges"] == [[3, 3]]
     assert entry["judge"]["requests"] == 0
     assert entry["recall"]["mean"] is None
     assert entry["factual_consistency"] is None
@@ -231,10 +255,42 @@ def test_existing_compaction_report_blocks_rescoring(
     assert output.read_text() == "prior report\n"
 
 
-def test_declined_or_malformed_compaction_is_unscored() -> None:
-    for output, expected in (("{}", "invalid_or_failed"), ('{"episodes":[]}', "declined")):
-        raw = {"request": 1, "usage": None, "compaction": {"output": output, "seconds": 0}}
-        report = asyncio.run(compaction.score_record(raw, None))
-        assert report["status"] == expected
-        assert report["compression"] is None
-        assert report["judge"]["requests"] == 0
+@pytest.mark.parametrize("proposal", [None, {}])
+def test_malformed_or_failed_compaction_is_unscored(proposal: Any) -> None:
+    raw = {"request": 1, "usage": None, "compaction": {
+        "format": COMPACTION_FORMAT, "output": proposal, "seconds": 0, "outcome": "rejected",
+        "before_input_estimate": 1000,
+    }}
+    report = asyncio.run(compaction.score_record(raw, None))
+    assert report["status"] == "invalid_or_failed"
+    assert report["compression"]["compacted_tokens"] is None
+    assert report["compression"]["ratio"] is None
+    assert report["judge"]["requests"] == 0
+
+
+def test_legacy_raw_capture_requires_its_archived_evaluator() -> None:
+    with pytest.raises(ValueError, match="archived evaluator or saved report"):
+        asyncio.run(compaction.score_record({"compaction": {"output": None}}, None))
+
+
+@pytest.mark.parametrize(
+    "sample", json.loads(compaction.SAMPLES.read_text()), ids=lambda sample: sample["id"],
+)
+def test_sample_generates_one_compaction_request(
+    tmp_path: Path, sample: dict[str, Any],
+) -> None:
+    model = ScriptedModel([compaction_turn("Source edited. Tests pending.")])
+    path = tmp_path / "capture.jsonl"
+    record = asyncio.run(compaction.generate(sample, model, path, model_name="scripted"))
+    event = record["compaction"]
+    assert compaction.read_records(path) == [record]
+    assert len(model.contexts) == 1 and model.contexts[0].goal
+    assert event["format"] == COMPACTION_FORMAT
+    assert event["outcome"] in {"accepted", "rejected"}
+    source = event["input"]
+    assert source["transcript_offsets"]["retained_messages_start"] == {
+        "retry-triage": 8, "cli-configuration": 5, "migration-checkpoint": 5,
+        "cache-investigation": 5, "noisy-build": 4, "review-handoff-history": 6,
+    }[sample["id"]]
+    assert source["messages_to_compress"] + source["retained_messages"] == sample["messages"]
+    assert record["facts"] == sample["facts"]
