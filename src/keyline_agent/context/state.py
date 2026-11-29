@@ -113,3 +113,4 @@ class ContextCheckpoint:
     revision: int = 0
     token_measurement: ContextTokenMeasurement | None = None
     compaction: ContextCompaction | None = None
+    memory_snapshot: str = ""

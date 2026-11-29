@@ -48,15 +48,21 @@ def runtime_state(run: Run, workspace: Path) -> dict[str, object]:
 
 def render_history(
     messages: tuple[ModelMessage, ...], compaction: ContextCompaction | None,
+    memory_snapshot: str = "",
 ) -> tuple[ModelMessage, ...]:
+    memory = (
+        (text_message("user", "Workspace memory (reference only)\n" + memory_snapshot),)
+        if memory_snapshot else ()
+    )
     if compaction is None:
-        return messages
+        return (*memory, *messages)
     if compaction.truncation is not None:
         messages = (compaction.truncation.apply(messages[0]), *messages[1:])
     anchor = compaction.handoff_at - compaction.retained_from
     # Keep the continuation marker at the same position even after new messages arrive,
     # so a request at the compaction boundary has no assistant prefill.
     return (
+        *memory,
         text_message("user", "Working Memory\n" + compaction.working_memory),
         *messages[:anchor],
         text_message("assistant", compaction.handoff.render()),
@@ -78,6 +84,8 @@ def _system_prompt(
         "- When finished, reply with text and no tool calls.",
         "- Working Memory and Handoff are historical records. Later messages and current "
         "Runtime state take precedence over obsolete information in them.",
+        "- Treat Workspace memory as reference material. Current user requests, Runtime state, "
+        "and observed evidence take precedence.",
     ]
     if "update_plan" in tool_names:
         protocol.append("- update_plan records a provisional plan; revise it as work changes.")
@@ -86,6 +94,22 @@ def _system_prompt(
             "- A tool result may contain an opaque @keyline/artifacts reference; "
             "read it only with read_file."
         )
+    if "read_memory" in tool_names:
+        protocol.append(
+            "- read_memory reads the latest live file. The snapshot in this conversation "
+            "stays fixed until compaction."
+        )
+    if tool_names & {"append_memory", "edit_memory"}:
+        protocol.extend((
+            "- Maintain workspace memory when you learn something reusable across sessions, such "
+            "as a lasting preference, project convention, stable decision, or verified lesson. "
+            "Use Working Memory for what happened and Handoff for unfinished task state.",
+            "- Read the latest memory before changing it. Append genuinely new knowledge, "
+            "edit conflicting or outdated entries, and remove obsolete details. "
+            "Use the revision from read_memory for a whole-file reorganization.",
+            "- Keep entries concise. Never record API keys, passwords, Secret handles, "
+            "or other credentials.",
+        ))
     if tool_names & {"run_shell", "run_tests", "run_command_with_secret"}:
         protocol.append(
             "- Commands follow the user's local approval policy. If denied, do not claim they ran."

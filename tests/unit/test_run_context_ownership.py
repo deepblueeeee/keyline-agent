@@ -93,7 +93,7 @@ def test_child_run_has_empty_private_history_and_checkpoint(tmp_path: Path) -> N
     assert store.load_run(child.run_id).parent_run_id == parent.run_id
     assert store.load_run(child.run_id).agent_spec_id == "reader"
     assert store.message_count(child.context_scope_id) == 1
-    assert store.load_context_checkpoint(child.context_scope_id) is None
+    assert store.load_context_checkpoint(child.context_scope_id) == ContextCheckpoint()
     child_messages = tuple(store.read_messages(child.context_scope_id))
     assert [item.message.content[0]["text"] for item in child_messages] == ["child goal"]
 

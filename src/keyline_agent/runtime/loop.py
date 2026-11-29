@@ -9,7 +9,9 @@ from typing import TYPE_CHECKING, Any
 
 from keyline_agent.context import ContextPressureError
 from keyline_agent.context.manager import ActiveContextManagers, AgentContextManager
+from keyline_agent.context.state import ContextCheckpoint
 from keyline_agent.errors import KeylineError
+from keyline_agent.memory.workspace import WorkspaceMemoryError, snapshot_memory
 from keyline_agent.models.base import ModelAdapter, ToolDefinition
 from keyline_agent.models.errors import ModelProtocolError
 from keyline_agent.models.protocol import ModelContext, ModelMessage, ToolCall
@@ -44,6 +46,7 @@ from keyline_agent.tools import (
     prepare_text_dependency,
     runtime_tool_definitions,
 )
+from keyline_agent.tools.memory import MEMORY_WRITE_TOOLS
 from keyline_agent.tools.registry import ToolRegistry
 from keyline_agent.tools.secret_command import SecretCommandRunner
 from keyline_agent.tools.worktree import WORKTREE_TOOL_NAMES
@@ -69,6 +72,26 @@ def context_manager_for_run(
         )
         active.register(run.context_scope_id, manager)
     return manager
+
+
+def _load_memory_snapshot(workspace: Path, emit: EmitCallback, *, operation: str) -> str | None:
+    try:
+        return snapshot_memory(workspace)
+    except WorkspaceMemoryError as exc:
+        emit(f"Workspace memory {operation} skipped: {exc}")
+        return None
+
+
+def initial_context_checkpoint(workspace: Path, emit: EmitCallback) -> ContextCheckpoint:
+    """Sample live memory before persisting a new scope, in a blocking worker."""
+    memory = _load_memory_snapshot(workspace, emit, operation="initialization")
+    return ContextCheckpoint(memory_snapshot=memory or "")
+
+
+def _tool_allowed(run: Run, name: str, allowed_tools: frozenset[str]) -> bool:
+    return name in allowed_tools and (
+        run.parent_run_id is None or name not in MEMORY_WRITE_TOOLS
+    )
 
 
 def _result_content(result: ToolResult) -> str:
@@ -127,13 +150,13 @@ async def _execute_tool_calls(
     store: RunStore,
     pending_messages: list[ModelMessage],
     scheduler: CooperativeScheduler,
-    worktrees: WorktreeManager | None = None,
-    allowed_tools: frozenset[str] | None = None,
+    worktrees: WorktreeManager | None,
+    allowed_tools: frozenset[str],
 ) -> tuple[ToolResult, ...]:
     results: list[ToolResult] = []
     for index, call in enumerate(calls):
         try:
-            allowed = allowed_tools is None or call.name in allowed_tools
+            allowed = _tool_allowed(run, call.name, allowed_tools)
             if call.name == PLAN_TOOL.name:
                 if allowed:
                     result = handle_plan(run, call)
@@ -200,6 +223,7 @@ async def _prepare_model_context(
     store: RunStore,
     context_manager: AgentContextManager,
     workspace: Path,
+    emit: EmitCallback,
 ) -> ModelContext:
     """Prepare the next request and persist any accepted compaction before using it."""
     scope = store.load_context_scope(run.context_scope_id)
@@ -212,9 +236,13 @@ async def _prepare_model_context(
         model=model,
         instructions=instructions,
         workspace=workspace,
+        load_memory=lambda: run_blocking(
+            lambda: _load_memory_snapshot(session.workspace, emit, operation="refresh")
+        ),
         save_checkpoint=lambda checkpoint: store.save_context_checkpoint(
             run.context_scope_id, checkpoint,
         ),
+        emit=emit,
     )
 
 
@@ -329,10 +357,11 @@ async def _run_turns(
     definitions = tuple(
         definition
         for definition in (*runtime_tool_definitions(), *registry.definitions())
-        if definition.name in agent_spec.allowed_tools
+        if _tool_allowed(run, definition.name, agent_spec.allowed_tools)
         and (delegation is not None or definition.name != DELEGATE_TOOL.name)
         and (run.parent_run_id is None or (
-            definition.name != DELEGATE_TOOL.name and definition.name not in WORKTREE_TOOL_NAMES
+            definition.name != DELEGATE_TOOL.name
+            and definition.name not in WORKTREE_TOOL_NAMES
         ))
         and (delegation is not None or definition.name not in WORKTREE_TOOL_NAMES)
     )
@@ -349,8 +378,8 @@ async def _run_turns(
             limit = f"/{run.max_steps}" if run.max_steps else ""
             emit(f"Model turn {run.model_turns + 1}{limit}")
             context = await _prepare_model_context(
-                session, run, model, definitions, agent_spec.instructions, store, context_manager,
-                workspace,
+                session, run, model, definitions, agent_spec.instructions, store,
+                context_manager, workspace, emit,
             )
             turn = await model.complete(context, definitions)
             run.model_turns += 1
@@ -482,6 +511,7 @@ async def _run_turns(
                         pending_messages,
                         scheduler,
                         worktrees,
+                        agent_spec.allowed_tools,
                     )
                     _append_tool_results(pending_messages, run, turn.tool_calls, results)
                     for call, result in zip(turn.tool_calls, results, strict=True):

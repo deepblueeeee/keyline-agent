@@ -70,7 +70,9 @@ class SQLiteStateStore(RunStore):
         with self._connect() as connection:
             initialize_schema(connection)
 
-    def create_session(self, session: Session) -> None:
+    def create_session(
+        self, session: Session, *, initial_checkpoint: ContextCheckpoint | None = None,
+    ) -> None:
         try:
             workspace = session.workspace.expanduser().resolve()
             with self._connect() as connection:
@@ -87,9 +89,8 @@ class SQLiteStateStore(RunStore):
                         session.updated_at,
                     ),
                 )
-                connection.execute(
-                    "INSERT INTO context_scopes (scope_id, session_id) VALUES (?, ?)",
-                    (session.context_scope.scope_id, session.session_id),
+                self._insert_context_scope(
+                    connection, session.context_scope, initial_checkpoint,
                 )
             session.workspace = workspace
         except (OSError, TypeError, ValueError, sqlite3.Error) as exc:
@@ -146,6 +147,7 @@ class SQLiteStateStore(RunStore):
         messages: tuple[ModelMessage, ...] = (),
         *,
         worktree: Worktree | None = None,
+        initial_checkpoint: ContextCheckpoint | None = None,
     ) -> tuple[SequencedMessage, ...]:
         """Atomically create a run and append its prompt to its context scope."""
         try:
@@ -182,10 +184,12 @@ class SQLiteStateStore(RunStore):
                         (run.context_scope_id,),
                     ).fetchone() is not None:
                         raise StorageError("Child context scope already exists")
-                    connection.execute(
-                        "INSERT INTO context_scopes (scope_id, session_id) VALUES (?, ?)",
-                        (run.context_scope_id, run.session_id),
+                    self._insert_context_scope(
+                        connection, ContextScope(run.context_scope_id, session.session_id),
+                        initial_checkpoint,
                     )
+                elif initial_checkpoint is not None:
+                    raise StorageError("Root runs reuse the existing context checkpoint")
                 elif run.context_scope_id != session.context_scope.scope_id:
                     raise StorageError("Root run must use the session's main context scope")
                 elif run.delegation_tool_call_id is not None:
@@ -239,6 +243,21 @@ class SQLiteStateStore(RunStore):
             return appended
         except (OSError, TypeError, ValueError, sqlite3.Error) as exc:
             raise _storage_error(exc) from None
+
+    @staticmethod
+    def _insert_context_scope(
+        connection: sqlite3.Connection, scope: ContextScope,
+        initial_checkpoint: ContextCheckpoint | None,
+    ) -> None:
+        checkpoint = initial_checkpoint or ContextCheckpoint()
+        connection.execute(
+            "INSERT INTO context_scopes (scope_id, session_id) VALUES (?, ?)",
+            (scope.scope_id, scope.session_id),
+        )
+        connection.execute(
+            "INSERT INTO context_checkpoints (scope_id, revision, snapshot_json) VALUES (?, ?, ?)",
+            (scope.scope_id, checkpoint.revision, _dump_context_checkpoint(checkpoint)),
+        )
 
     def checkpoint_run(
         self,
@@ -861,6 +880,7 @@ def _dump_json(value: Any) -> str:
 def _dump_context_checkpoint(checkpoint: ContextCheckpoint) -> str:
     state = asdict(checkpoint)
     del state["revision"]
+    state["format_version"] = 1
     return _dump_json(state)
 
 
@@ -873,7 +893,11 @@ def _load_context_checkpoint(value: str, revision: int) -> ContextCheckpoint:
         format_fields = state.keys() - {
             "source_message_count", "max_tool_result_tokens", "token_measurement",
         }
-        if format_fields == {"compaction"}:
+        if format_fields == {"compaction", "memory_snapshot", "format_version"}:
+            if type(state["format_version"]) is not int or state["format_version"] != 1:
+                raise ValueError
+            raw = state["compaction"]
+        elif format_fields == {"compaction"}:
             raw = state["compaction"]
         elif format_fields == {"stale_mask_through"}:
             # Phase 1 had recoverable raw history and a disposable masking cursor.
@@ -886,6 +910,10 @@ def _load_context_checkpoint(value: str, revision: int) -> ContextCheckpoint:
             if raw["truncation"] is not None:
                 raw["truncation"] = TextRetention(**raw["truncation"])
             compaction = ContextCompaction(**raw)
+        memory = state.get("memory_snapshot", "")
+        if not isinstance(memory, str):
+            raise ValueError
+        memory.encode("utf-8")
         return ContextCheckpoint(
             source_message_count=state["source_message_count"],
             max_tool_result_tokens=state["max_tool_result_tokens"],
@@ -894,6 +922,7 @@ def _load_context_checkpoint(value: str, revision: int) -> ContextCheckpoint:
                 None if measurement is None else ContextTokenMeasurement(**measurement)
             ),
             compaction=compaction,
+            memory_snapshot=memory,
         )
     except (KeyError, TypeError, ValueError):
         raise StorageError("Stored context checkpoint fields are invalid") from None

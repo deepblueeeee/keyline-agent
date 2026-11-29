@@ -120,7 +120,7 @@ def demo_agent_spec(allowed_tools: Iterable[str]) -> AgentSpec:
 
 def child_agent_specs(model_name: str, budget: ContextBudgetPolicy) -> tuple[AgentSpec, ...]:
     """Configured, non-persisted child profiles available to the main agent."""
-    read_tools = frozenset({"read_file", "search_files", "wait_for_text"})
+    read_tools = frozenset({"read_file", "search_files", "wait_for_text", "read_memory"})
     return (
         AgentSpec(
             "explorer",

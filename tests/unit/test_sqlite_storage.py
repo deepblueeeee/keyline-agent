@@ -182,6 +182,7 @@ def test_context_checkpoint_is_small_separate_metadata_with_revision_cas(
     assert "需要用户决定" not in snapshot
     assert set(json.loads(snapshot)) == {
         "source_message_count", "compaction", "max_tool_result_tokens", "token_measurement",
+        "memory_snapshot", "format_version",
     }
     with pytest.raises(StorageError, match="revision is stale"):
         store.save_context_checkpoint(run.context_scope_id, checkpoint)
@@ -233,7 +234,25 @@ def test_checkpoint_distinguishes_old_format_from_missing_compaction(tmp_path: P
         store.load_context_checkpoint(run.context_scope_id)
     assert tuple(store.read_messages(run.context_scope_id)) == transcript
 
+    phase_two = json.loads(snapshot)
+    del phase_two["memory_snapshot"]
+    with sqlite3.connect(store.database_path) as connection:
+        connection.execute(
+            "UPDATE context_checkpoints SET snapshot_json = ?", (json.dumps(phase_two),),
+        )
+    with pytest.raises(StorageError, match="checkpoint fields are invalid"):
+        store.load_context_checkpoint(run.context_scope_id)
+
+    del phase_two["format_version"]
+    with sqlite3.connect(store.database_path) as connection:
+        connection.execute(
+            "UPDATE context_checkpoints SET snapshot_json = ?", (json.dumps(phase_two),),
+        )
+    assert store.load_context_checkpoint(run.context_scope_id) == saved
+
     legacy = {**incomplete, "stale_mask_through": [2, 0]}
+    del legacy["memory_snapshot"]
+    del legacy["format_version"]
     with sqlite3.connect(store.database_path) as connection:
         connection.execute(
             "UPDATE context_checkpoints SET snapshot_json = ?", (json.dumps(legacy),),
@@ -255,8 +274,8 @@ def test_migration_discards_derived_checkpoint_and_preserves_transcript(tmp_path
     with sqlite3.connect(database) as connection:
         connection.execute("PRAGMA user_version = 16")
         connection.execute(
-            "INSERT INTO context_checkpoints VALUES (?, ?, ?)",
-            (run.context_scope_id, 1, '{"format":{"version":1},"state":{"episodes":[]}}'),
+            "UPDATE context_checkpoints SET revision = ?, snapshot_json = ? WHERE scope_id = ?",
+            (1, '{"format":{"version":1},"state":{"episodes":[]}}', run.context_scope_id),
         )
 
     reopened = SQLiteStateStore(database)

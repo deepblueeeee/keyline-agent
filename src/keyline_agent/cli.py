@@ -48,6 +48,7 @@ from keyline_agent.runtime.errors import AgentLoopError, UserCancelledError
 from keyline_agent.runtime.loop import (
     context_manager_for_run,
     continue_run,
+    initial_context_checkpoint,
     prepare_run_for_resume,
     start_run,
 )
@@ -558,7 +559,8 @@ async def _run_real(args: argparse.Namespace) -> int:
     terminal = TerminalInput()
     approval = _approval_callback(settings.approval_mode, terminal=terminal)
     registry = create_default_registry(
-        approval, async_approval=_async_approval_callback(settings.approval_mode, terminal)
+        approval, async_approval=_async_approval_callback(settings.approval_mode, terminal),
+        memory_workspace=workspace,
     )
     agent_specs = _agent_specs(settings, registry)
     main_spec = agent_specs["main"]
@@ -570,7 +572,8 @@ async def _run_real(args: argparse.Namespace) -> int:
         max_steps=(main_spec.default_max_steps if args.max_steps is None else args.max_steps),
         agent_spec_id=main_spec.spec_id,
     )
-    store.create_session(session)
+    initial_checkpoint = await run_blocking(lambda: initial_context_checkpoint(workspace, print))
+    store.create_session(session, initial_checkpoint=initial_checkpoint)
     print(f"Session created: {session.session_id}")
     secret_writer, secret_command_runner = _create_secret_capabilities(
         _approval_callback(settings.approval_mode, with_secret=True, terminal=terminal),
@@ -615,7 +618,8 @@ async def _resume_session(args: argparse.Namespace) -> int:
     terminal = TerminalInput()
     approval = _approval_callback(settings.approval_mode, terminal=terminal)
     registry = create_default_registry(
-        approval, async_approval=_async_approval_callback(settings.approval_mode, terminal)
+        approval, async_approval=_async_approval_callback(settings.approval_mode, terminal),
+        memory_workspace=session.workspace,
     )
     secret_writer, secret_command_runner = _create_secret_capabilities(
         _approval_callback(settings.approval_mode, with_secret=True, terminal=terminal),
@@ -828,7 +832,7 @@ async def _run_demo(_args: argparse.Namespace) -> int:
         shutil.copytree(fixture, workspace)
         print(f"Running isolated scripted demo in {workspace}")
         session = Session(workspace=workspace)
-        registry = create_default_registry(lambda _cwd, _argv: True)
+        registry = create_default_registry(lambda _cwd, _argv: True, memory_workspace=workspace)
         demo_spec = demo_agent_spec(
             definition.name for definition in (*runtime_tool_definitions(), *registry.definitions())
         )
@@ -839,7 +843,10 @@ async def _run_demo(_args: argparse.Namespace) -> int:
             model_name=demo_spec.model_name,
         )
         store = SQLiteStateStore(Path(temporary) / "demo.db")
-        store.create_session(session)
+        initial_checkpoint = await run_blocking(
+            lambda: initial_context_checkpoint(workspace, print)
+        )
+        store.create_session(session, initial_checkpoint=initial_checkpoint)
         await start_run(
             session,
             run,

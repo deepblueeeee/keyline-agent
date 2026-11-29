@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from copy import deepcopy
 from dataclasses import replace
 from pathlib import Path
@@ -47,6 +47,7 @@ class AgentContextManager:
         self._messages: list[ModelMessage] | None = None
         self._saved = ContextCheckpoint(max_tool_result_tokens=self.policy.max_tool_result_tokens)
         self._compaction = self._saved.compaction
+        self._memory_snapshot = self._saved.memory_snapshot
         self._token_measurement = self._saved.token_measurement
         if scope_id is not None:
             self.bind_scope(scope_id)
@@ -82,7 +83,9 @@ class AgentContextManager:
         """Render the current messages and authoritative Run state."""
         self.bind_scope(run.context_scope_id)
         path = workspace if workspace is not None else run.workspace(session)
-        messages = render_history(tuple(self._messages or ()), self._compaction)
+        messages = render_history(
+            tuple(self._messages or ()), self._compaction, self._memory_snapshot,
+        )
         return render_context(run, path, messages, instructions, tools)
 
     async def prepare(
@@ -94,7 +97,9 @@ class AgentContextManager:
         model: ModelAdapter,
         instructions: str,
         workspace: Path | None = None,
+        load_memory: Callable[[], Awaitable[str | None]] | None = None,
         save_checkpoint: Callable[[ContextCheckpoint], ContextCheckpoint] | None = None,
+        emit: Callable[[str], None] | None = None,
     ) -> ModelContext:
         """Compact once under pressure and commit only after validating the new request."""
         context = self.build(session, run, tools, instructions=instructions, workspace=workspace)
@@ -134,26 +139,41 @@ class AgentContextManager:
         compaction = ContextCompaction(
             result.working_memory, result.handoff, retained_from, count, cut,
         )
-        candidate = replace(
-            context, messages=deepcopy(render_history(messages[boundary:], compaction)),
-        )
+        def candidate_for(memory: str) -> ModelContext:
+            visible = render_history(messages[boundary:], compaction, memory)
+            candidate = replace(context, messages=deepcopy(visible))
+            estimate_after = estimate_model_context(candidate, tools, self.estimator)
+            if estimate_after > hard_limit:
+                raise ContextPressureError("Compacted context exceeds the hard context limit")
+            if estimate_after >= min(pressure, estimate_before):
+                raise ContextPressureError("Compaction did not reduce context usage")
+            return candidate
+
+        memory = await load_memory() if load_memory is not None else None
+        if memory is None:
+            memory = self._memory_snapshot
+        try:
+            candidate = candidate_for(memory)
+        except ContextPressureError as exc:
+            if memory == self._memory_snapshot:
+                raise
+            if emit is not None:
+                emit(f"Workspace memory refresh skipped: {exc}")
+            memory = self._memory_snapshot
+            candidate = candidate_for(memory)
         validate_tool_rounds(candidate.messages)
-        estimate_after = estimate_model_context(candidate, tools, self.estimator)
-        if estimate_after > hard_limit:
-            raise ContextPressureError("Compacted context exceeds the hard context limit")
-        if estimate_after >= min(pressure, estimate_before):
-            raise ContextPressureError("Compaction did not reduce context usage")
 
         if save_checkpoint is not None:
             checkpoint = replace(
                 self._saved, source_message_count=count, compaction=compaction,
-                token_measurement=None,
+                token_measurement=None, memory_snapshot=memory,
             )
             saved = save_checkpoint(checkpoint)
             _validate_saved_checkpoint(checkpoint, saved)
             self._saved = saved
         self._messages = list(messages[boundary:])
         self._compaction = compaction
+        self._memory_snapshot = memory
         self._token_measurement = None
         return candidate
 
@@ -170,6 +190,8 @@ class AgentContextManager:
             raise ContextStateError("Context state is already initialized")
         saved = checkpoint or self._saved
         _validate_checkpoint(saved, source_message_count)
+        if saved.source_message_count == 0:
+            saved = replace(saved, max_tool_result_tokens=self.policy.max_tool_result_tokens)
         compaction = saved.compaction
         start = compaction.retained_from if compaction else 0
         messages = self._project(
@@ -188,6 +210,7 @@ class AgentContextManager:
         self._messages = messages
         self._saved = saved
         self._compaction = compaction
+        self._memory_snapshot = saved.memory_snapshot
         self._token_measurement = saved.token_measurement
 
     def ingest_messages(
@@ -224,12 +247,13 @@ class AgentContextManager:
         count = self.message_count(scope)
         if (
             self._compaction == self._saved.compaction
+            and self._memory_snapshot == self._saved.memory_snapshot
             and self._token_measurement == self._saved.token_measurement
         ):
             return None
         return replace(
             self._saved, source_message_count=count, compaction=self._compaction,
-            token_measurement=self._token_measurement,
+            token_measurement=self._token_measurement, memory_snapshot=self._memory_snapshot,
         )
 
     def checkpoint_saved(self, scope: ContextScope, checkpoint: ContextCheckpoint) -> None:

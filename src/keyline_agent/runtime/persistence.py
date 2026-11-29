@@ -17,8 +17,10 @@ class RunStore(Protocol):
     Loaded objects are independent snapshots suitable for runtime recovery.
     """
 
-    def create_session(self, session: Session) -> None:
-        """Persist a new session."""
+    def create_session(
+        self, session: Session, *, initial_checkpoint: ContextCheckpoint | None = None,
+    ) -> None:
+        """Persist a new session and its main scope's initial checkpoint."""
         ...
 
     def load_session(self, session_id: str) -> Session:
@@ -64,8 +66,9 @@ class RunStore(Protocol):
         messages: tuple[ModelMessage, ...] = (),
         *,
         worktree: Worktree | None = None,
+        initial_checkpoint: ContextCheckpoint | None = None,
     ) -> tuple[SequencedMessage, ...]:
-        """Persist a run and append messages to its context scope."""
+        """Persist a run, with an initial checkpoint when it creates a child scope."""
         ...
 
     def load_worktree(self, owner_run_id: str) -> Worktree | None:

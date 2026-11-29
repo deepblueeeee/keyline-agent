@@ -19,6 +19,7 @@ from keyline_agent import cli
 from keyline_agent.context.budget import ContextBudgetPolicy
 from keyline_agent.context.manager import ActiveContextManagers
 from keyline_agent.inputs import EphemeralSecretStore
+from keyline_agent.memory.workspace import append_memory, read_memory
 from keyline_agent.models.base import ToolDefinition
 from keyline_agent.models.protocol import ModelContext, ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
@@ -92,7 +93,7 @@ class Scenario:
             self.approvals.append(cwd)
             return True
 
-        self.registry = create_default_registry(approve)
+        self.registry = create_default_registry(approve, memory_workspace=self.repo)
         budget = ContextBudgetPolicy()
         self.main = main_agent_spec(
             "scripted", (tool.name for tool in (
@@ -138,6 +139,53 @@ class Scenario:
             self.session, self.parent, model, self.registry, store=self.store,
             agent_spec=self.main, delegation=self.runtime,
         )
+
+
+@run_async
+async def test_worktree_child_reads_original_workspace_memory_and_cannot_write(
+    tmp_path: Path,
+) -> None:
+    case = Scenario(tmp_path)
+    parent = ScriptedModel([
+        turn(ToolCall("remember", "append_memory", {"content": "Parent convention"})),
+        turn(delegate("implement", "implementer", "Work in isolation")),
+        done(),
+    ])
+    child = ScriptedModel([
+        turn(ToolCall("read", "read_memory", {})),
+        turn(ToolCall("try-write", "append_memory", {"content": "Unauthorized child note"})),
+        turn(ToolCall("try-edit", "edit_memory", {
+            "old_text": "Parent convention", "new_text": "Unauthorized child edit",
+        })),
+        done(),
+    ])
+    spec = case.specs["implementer"]
+    case.specs["implementer"] = replace(
+        spec, allowed_tools=spec.allowed_tools | {"append_memory", "edit_memory"},
+    )
+
+    def model_for_child(_spec):
+        append_memory(case.repo, "Added after child creation")
+        return child
+
+    await case.start(parent, model_for_child)
+    assert case.parent.status is RunStatus.COMPLETED
+    (child_run,) = case.children()
+    assert child_run.status is RunStatus.COMPLETED
+    assert Path(child.contexts[0].workspace) != case.repo
+    tools = {item.name for item in child.tool_sets[0]}
+    assert "read_memory" in tools and not tools & {"append_memory", "edit_memory"}
+    assert child.contexts[0].messages[0].content[0]["text"] == (
+        "Workspace memory (reference only)\nParent convention\n"
+    )
+    assert parent.contexts[0].messages[0] == parent.contexts[-1].messages[0]
+    assert parent.contexts[0].messages[0].content[0]["text"] == case.parent.goal
+    observed = json.loads(child.contexts[1].messages[-1].content[0]["content"])
+    assert "Added after child creation" in observed["stdout"]
+    for context in child.contexts[2:]:
+        refused = json.loads(context.messages[-1].content[0]["content"])
+        assert not refused["ok"] and "allowed" in refused["stderr"]
+    assert read_memory(case.repo) == "Parent convention\n\nAdded after child creation\n"
 
 
 @run_async

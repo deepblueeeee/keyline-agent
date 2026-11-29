@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any, TextIO
 
 from keyline_agent.artifacts import ArtifactReferenceError, open_text_artifact
-from keyline_agent.config.paths import private_state_roots
+from keyline_agent.config.paths import private_state_roots, workspace_memory_root
 from keyline_agent.models.base import ToolDefinition
 from keyline_agent.runtime.errors import ToolExecutionError
 from keyline_agent.runtime.state import ReplayPolicy, ToolResult
@@ -90,7 +90,7 @@ def resolve_workspace_path(workspace: Path, raw_path: str) -> Path:
         raise ToolExecutionError(
             "Resolved path escapes the workspace. Try a workspace-relative path."
         )
-    if any(resolved.is_relative_to(private) for private in private_state_roots()):
+    if any(resolved.is_relative_to(private) for private in _private_file_roots()):
         raise ToolExecutionError("User configuration and credentials are not workspace files")
     return resolved
 
@@ -278,6 +278,10 @@ def _read_character_range(
     return ToolResult(ok=True, stdout=f"{visible}{notice}")
 
 
+def _private_file_roots() -> tuple[Path, ...]:
+    return (*private_state_roots(), workspace_memory_root())
+
+
 def _iter_workspace_files(root: Path, workspace: Path) -> Iterator[Path]:
     if root.is_file():
         yield root
@@ -285,15 +289,21 @@ def _iter_workspace_files(root: Path, workspace: Path) -> Iterator[Path]:
     if not root.is_dir():
         return
     workspace_root = workspace.resolve()
+    private_roots = _private_file_roots()
     for directory, directory_names, file_names in os.walk(root, followlinks=False):
-        directory_names[:] = sorted(
-            name for name in directory_names if name not in _IGNORED_DIRECTORIES
-        )
         base = Path(directory)
+        directory_names[:] = sorted(
+            name for name in directory_names
+            if name not in _IGNORED_DIRECTORIES
+            and not any((base / name).is_relative_to(private) for private in private_roots)
+        )
         for file_name in sorted(file_names):
             candidate = base / file_name
             try:
-                if candidate.resolve().is_relative_to(workspace_root):
+                resolved = candidate.resolve()
+                if resolved.is_relative_to(workspace_root) and not any(
+                    resolved.is_relative_to(private) for private in private_roots
+                ):
                     yield candidate
             except OSError:
                 continue

@@ -20,6 +20,7 @@ from keyline_agent.runtime.loop import (
     _sync_context,
     context_manager_for_run,
     continue_run,
+    initial_context_checkpoint,
 )
 from keyline_agent.runtime.persistence import RunStore
 from keyline_agent.runtime.progress import bind_reporter
@@ -90,7 +91,7 @@ class DelegationRuntime:
         store: RunStore,
     ) -> tuple[Run, ...]:
         children = await run_blocking(
-            lambda: _ensure_children(session, parent, calls, prepared, store, self.worktrees)
+            lambda: _ensure_children(session, parent, calls, prepared, store, self.worktrees, emit)
         )
         for child in children:
             if child.status is RunStatus.COMPLETED:
@@ -180,6 +181,7 @@ def _ensure_children(
     prepared: tuple[DelegatedTask, ...],
     store: RunStore,
     manager: WorktreeManager,
+    emit: EmitCallback,
 ) -> tuple[Run, ...]:
     if len(calls) != len(prepared) or not calls:
         raise AgentLoopError("Delegation batch must contain prepared tool calls")
@@ -238,16 +240,26 @@ def _ensure_children(
             messages = (
                 ModelMessage("user", ({"type": "text", "text": child.goal},), run_id=child.run_id),
             )
+            initial_checkpoint = initial_context_checkpoint(
+                session.workspace, bind_reporter(emit, child),
+            )
             if record is None:
                 try:
-                    store.create_run(session, child, messages)
+                    store.create_run(
+                        session, child, messages, initial_checkpoint=initial_checkpoint,
+                    )
                 except WorktreeUnavailableError as exc:
                     child.workspace_binding = WorkspaceBinding()
                     child.error = str(exc)
                     child.transition(RunStatus.FAILED)
-                    store.create_run(session, child, messages)
+                    store.create_run(
+                        session, child, messages, initial_checkpoint=initial_checkpoint,
+                    )
             else:
-                store.create_run(session, child, messages, worktree=record)
+                store.create_run(
+                    session, child, messages, worktree=record,
+                    initial_checkpoint=initial_checkpoint,
+                )
             runs.append(child)
         children.append(child)
     return tuple(children)

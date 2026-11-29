@@ -25,3 +25,8 @@ def keyline_home() -> Path:
 def artifact_directory() -> Path:
     """Return the private directory backing model-readable artifact references."""
     return keyline_home() / "artifacts"
+
+
+def workspace_memory_root() -> Path:
+    """Return the reserved directory for Workspace memories."""
+    return keyline_home() / "workspace-memory"

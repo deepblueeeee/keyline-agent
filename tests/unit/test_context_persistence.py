@@ -64,10 +64,7 @@ def test_restore_streams_the_transcript_and_appended_suffix(
     assert manager.pending_checkpoint(session.context_scope) is None
 
 
-def test_restore_rebuilds_externalized_result_and_reuses_its_path(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setenv("KEYLINE_HOME", str(tmp_path / "keyline-agent-home"))
+def test_restore_rebuilds_externalized_result_and_reuses_its_path(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     run = Run(goal="inspect", session_id=session.session_id, agent_spec_id="test")
     store = fresh_store(tmp_path, session)

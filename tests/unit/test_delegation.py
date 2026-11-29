@@ -1,12 +1,14 @@
 import json
 from dataclasses import replace
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 import keyline_agent.runtime.delegation as runtime_delegation
 from keyline_agent.context.budget import ContextBudgetPolicy
 from keyline_agent.context.manager import ActiveContextManagers
+from keyline_agent.memory.workspace import append_memory
 from keyline_agent.models.protocol import ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.agents import AgentSpec, child_agent_specs
@@ -624,16 +626,18 @@ async def test_interrupted_batch_creation_restores_only_missing_child(
     delegation.agent_specs["reviewer"] = AgentSpec(
         "reviewer", "scripted", "Review only.", allowed_tools={"read_file"}
     )
+    append_memory(session.workspace, "Initial convention")
     original_create = store.create_run
 
     def interrupt_second_child(
         current_session: Session,
         run: Run,
         messages: tuple = (),
+        **kwargs: Any,
     ) -> tuple:
         if run.delegation_tool_call_id == "review":
             raise KeyboardInterrupt
-        return original_create(current_session, run, messages)
+        return original_create(current_session, run, messages, **kwargs)
 
     monkeypatch.setattr(store, "create_run", interrupt_second_child)
     with pytest.raises(KeyboardInterrupt):
@@ -644,6 +648,7 @@ async def test_interrupted_batch_creation_restores_only_missing_child(
     assert [run.delegation_tool_call_id for run in store.list_runs(session.session_id)] == [
         None, "explore",
     ]
+    append_memory(session.workspace, "New convention")
     monkeypatch.setattr(store, "create_run", original_create)
     restored = store.load_run(parent.run_id)
     restored_delegation = DelegationRuntime(
@@ -657,7 +662,11 @@ async def test_interrupted_batch_creation_restores_only_missing_child(
         agent_spec=main_spec, delegation=restored_delegation,
     )
     assert restored.status is RunStatus.COMPLETED
-    assert len(store.list_runs(session.session_id)) == 3
+    _, explorer, reviewer = store.list_runs(session.session_id)
+    first = store.load_context_checkpoint(explorer.context_scope_id)
+    second = store.load_context_checkpoint(reviewer.context_scope_id)
+    assert first is not None and first.memory_snapshot == "Initial convention\n"
+    assert second is not None and second.memory_snapshot == "Initial convention\n\nNew convention\n"
 
 
 @run_async

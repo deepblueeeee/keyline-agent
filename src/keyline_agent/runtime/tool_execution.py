@@ -82,7 +82,7 @@ async def execute_tool_call(
     scheduler: CooperativeScheduler,
     *,
     worktrees: WorktreeManager | None = None,
-    allowed: bool = True,
+    allowed: bool,
 ) -> ToolResult:
     tool = _pending_tool(session, run, call, registry, store)
     if tool.status in {ToolRunStatus.SUCCEEDED, ToolRunStatus.FAILED}:
