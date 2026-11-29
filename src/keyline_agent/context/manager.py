@@ -17,16 +17,26 @@ from keyline_agent.context.budget import (
     measure_model_turn,
 )
 from keyline_agent.context.compaction import (
+    COMPACTION_ATTEMPTS,
     CompactionResult,
     compaction_request,
     recent_boundary,
     split_history,
     validate_tool_rounds,
 )
-from keyline_agent.context.errors import ContextPressureError, ContextStateError
+from keyline_agent.context.errors import (
+    CompactionOutputTruncated,
+    ContextPressureError,
+    ContextStateError,
+)
 from keyline_agent.context.projection import project_message
 from keyline_agent.context.render import render_context, render_history
-from keyline_agent.context.state import ContextCheckpoint, ContextCompaction, SequencedMessage
+from keyline_agent.context.state import (
+    ContextCheckpoint,
+    ContextCompaction,
+    SequencedMessage,
+    text_message,
+)
 from keyline_agent.models.base import ModelAdapter, ToolDefinition
 from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn
 from keyline_agent.runtime.state import ContextScope, Run, SecretHandleStatus, Session
@@ -145,13 +155,39 @@ class AgentContextManager:
             state["available_secrets"] = available
             secret_state = "\n\nAvailable Secret handles at compaction: " + compact_json(available)
         retained_from = first + boundary
-        request = compaction_request(context, previous, replaced, retained, state, retained_from)
+        request = compaction_request(
+            context, previous, replaced, retained, state, retained_from,
+            self.policy.compaction_summary_tokens,
+        )
         estimate_before = estimate_model_context(context, tools, self.estimator)
-        request_tokens = estimate_model_context(request, (), self.estimator)
-        if request_tokens + max(0, pressure - estimate_before) > hard_limit:
-            raise ContextPressureError("Compaction input exceeds the hard context limit")
+        estimate_margin = max(0, pressure - estimate_before)
+        for attempt in range(COMPACTION_ATTEMPTS):
+            headroom = (
+                self.policy.context_window_tokens - estimate_margin
+                - estimate_model_context(request, (), self.estimator)
+            )
+            if headroom <= 0:
+                if not attempt:
+                    raise ContextPressureError("Compaction input exceeds the hard context limit")
+                break
+            max_tokens = min(self.policy.compaction_output_tokens, headroom)
+            request = replace(request, max_tokens=max_tokens)
+            turn = await model.complete(request, ())
+            if turn.stop_reason != "max_tokens":
+                break
+            if emit is not None:
+                emit(f"Compaction output truncated (attempt {attempt + 1}, usage={turn.usage})")
+            request = replace(request, messages=(*request.messages, text_message(
+                "user", "The proposal was truncated. Return a shorter complete JSON object.",
+            )))
+        if turn.stop_reason == "max_tokens":
+            if pressure <= hard_limit:
+                if emit is not None:
+                    emit("Compaction retries exhausted. Continuing with the existing context.")
+                return context
+            raise CompactionOutputTruncated("Compaction output truncated after retries")
 
-        result = CompactionResult.from_turn(await model.complete(request, ()))
+        result = CompactionResult.from_turn(turn)
         handoff = result.handoff
         if secret_state is not None:
             handoff = replace(handoff, current_state=handoff.current_state + secret_state)
@@ -183,6 +219,11 @@ class AgentContextManager:
             memory = self._memory_snapshot
             candidate = candidate_for(memory)
         validate_tool_rounds(candidate.messages)
+        summary_tokens = self.estimator.estimate_text(
+            compaction.working_memory + "\n" + compaction.handoff.render()
+        )
+        if summary_tokens > self.policy.compaction_summary_tokens:
+            raise ContextPressureError("Compaction summary exceeds its retained token limit")
 
         if save_checkpoint is not None:
             checkpoint = replace(

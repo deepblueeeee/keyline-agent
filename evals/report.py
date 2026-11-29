@@ -311,7 +311,7 @@ def build_report(
         count = None if stages["Unsplit"] else len(compaction_events)
         complete = len(observed) == count
         outcomes = Counter(event["outcome"] for event in observed)
-        for outcome in ("committed", "accepted", "rejected", "interrupted"):
+        for outcome in ("committed", "accepted", "rejected", "interrupted", "truncated"):
             add(EFFICIENCY, f"Compaction · {outcome}", outcomes[outcome] if complete else None,
                 run_scope, len(observed), count)
         pairs = [event for event in observed if event.get("after_input_estimate") is not None]

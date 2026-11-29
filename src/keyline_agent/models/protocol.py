@@ -38,6 +38,7 @@ def same_tool_round(previous: ModelMessage, current: ModelMessage) -> bool:
 class ModelContext:
     system_prompt: str
     messages: tuple[ModelMessage, ...]
+    max_tokens: int | None = None
 
 
 @dataclass(slots=True, frozen=True)

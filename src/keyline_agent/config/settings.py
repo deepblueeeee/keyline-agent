@@ -42,7 +42,7 @@ def load_runtime_settings(*, model_override: str | None = None) -> RuntimeSettin
         scheduler.get("max_model_requests", 4), "scheduler.max_model_requests", 1
     )
     _check_keys(model, {"max_tokens"}, "model")
-    _check_keys(context, {"context_window_tokens"}, "context")
+    _check_keys(context, {"context_window_tokens", "compaction_output_tokens"}, "context")
     _check_keys(approval, {"mode"}, "approval")
     raw_mode = approval.get("mode", ApprovalMode.ALWAYS_ASK.value)
     if not isinstance(raw_mode, str):
@@ -78,6 +78,11 @@ def load_runtime_settings(*, model_override: str | None = None) -> RuntimeSettin
         defaults,
         context_window_tokens=context_window_tokens,
         reserved_output_tokens=provider.max_tokens,
+        compaction_output_tokens=_integer(
+            context.get("compaction_output_tokens", defaults.compaction_output_tokens),
+            "context.compaction_output_tokens",
+            1,
+        ),
     )
     if policy.pressure_trigger_tokens <= 0:
         raise KeylineError("Model token limits leave too little context input budget")

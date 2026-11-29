@@ -268,7 +268,8 @@ def test_config_show_displays_effective_nonsecret_settings(
     config_home = Path.home() / ".keyline-agent"
     config_home.mkdir(mode=0o700)
     (config_home / "config.toml").write_text(
-        "[model]\nmax_tokens = 4096\n[context]\ncontext_window_tokens = 131072\n",
+        "[model]\nmax_tokens = 4096\n[context]\ncontext_window_tokens = 131072\n"
+        "compaction_output_tokens = 65536\n",
         encoding="utf-8",
     )
     monkeypatch.setenv("KEYLINE_HOME", str(home))
@@ -280,6 +281,7 @@ def test_config_show_displays_effective_nonsecret_settings(
     assert f"Configuration: {config_home / 'config.toml'}" in captured.out
     assert "max_tokens = 4096" in captured.out
     assert "context_window_tokens = 131072" in captured.out
+    assert "compaction_output_tokens = 65536" in captured.out
     assert 'mode = "always_ask"' in captured.out
     assert "pressure_trigger_ratio" not in captured.out
     assert "reserved_output_tokens" not in captured.out
@@ -536,6 +538,44 @@ def test_cli_reopens_the_same_run_after_disabling_its_turn_limit(
     assert completed.model_turns == 2 and completed.max_steps == 0
     assert result.read_text() == "kept across resume"
     assert model.contexts[0].messages[-1].content[0]["tool_use_id"] == call.id
+
+
+@pytest.mark.parametrize("max_steps", [1, 0])
+def test_cli_resumes_truncated_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, max_steps: int,
+) -> None:
+    home = tmp_path / "state"
+    monkeypatch.setenv("KEYLINE_HOME", str(home))
+    monkeypatch.setattr(cli.sys, "stdin", _TTY(False))
+    truncated = ModelTurn(({"type": "text", "text": "Discard me"},), stop_reason="max_tokens")
+    attempts = max_steps or 2
+    model = ScriptedModel([truncated] * attempts)
+    monkeypatch.setattr(cli, "_create_real_model", lambda _: model)
+    assert cli.main(["run", str(tmp_path), "Task", "--max-steps", str(max_steps)]) == 2
+    store = _store(home)
+    (paused,) = store.list_runs()
+    assert paused.status is RunStatus.PAUSED and paused.model_turns == attempts
+    if not max_steps:
+        assert paused.error == "Model output truncated after retry"
+    prior = history(store, store.load_session(paused.session_id))
+    assert len(prior) == attempts + 1
+    assert all(message.role == "user" for message in prior)
+    assert all("was truncated" in message.content[0]["text"] for message in prior[1:])
+
+    resumed = ScriptedModel([_finish("Done")])
+    monkeypatch.setattr(cli, "_create_real_model", lambda _: resumed)
+    args = ["resume", paused.session_id]
+    if max_steps:
+        assert cli.main(args) == 2
+        assert resumed.contexts == []
+        args += ["--max-steps", "0"]
+    assert cli.main(args) == 0
+    (completed,) = store.list_runs()
+    assert completed.run_id == paused.run_id
+    assert completed.status is RunStatus.COMPLETED and completed.error is None
+    assert completed.model_turns == attempts + 1
+    assert resumed.contexts[0].messages == tuple(prior)
+    assert resumed.contexts[0].system_prompt == model.contexts[0].system_prompt
 
 
 def test_multiple_waits_resume_after_partial_input_across_cli_processes(

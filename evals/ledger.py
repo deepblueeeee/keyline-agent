@@ -88,14 +88,18 @@ class BudgetedModel:
                     "output": None,
                 }
             turn = await self.model.complete(context, tools)
-            if "compaction" in record:
+            record["stop_reason"] = turn.stop_reason
+            if purpose == "compaction" and turn.stop_reason != "max_tokens":
                 try:
                     output = CompactionResult.from_turn(turn)
                 except ContextPressureError as exc:
                     record["compaction"]["response_error"] = str(exc)
                 else:
                     record["compaction"]["output"] = asdict(output)
-            if purpose == "agent" and (run := current_run()) is not None and turn.tool_calls:
+            if (
+                purpose == "agent" and turn.stop_reason != "max_tokens"
+                and (run := current_run()) is not None and turn.tool_calls
+            ):
                 # The eval runner uses a single agent with a fixed tool registry.
                 if not self.recorded_tool_definitions:
                     record["tool_definitions"] = [tool.as_anthropic() for tool in tools]
@@ -118,7 +122,10 @@ class BudgetedModel:
             record["seconds"] = round(monotonic() - started, 3)
             if "compaction" in record:
                 record["compaction"]["seconds"] = record["seconds"]
-                if self.observe_compaction:
+                if record.get("stop_reason") == "max_tokens":
+                    record["compaction"]["outcome"] = "truncated"
+                    self.write(record)
+                elif self.observe_compaction:
                     self.compaction_record = record
                 else:
                     self.write(record)

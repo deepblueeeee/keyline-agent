@@ -71,9 +71,13 @@ def measure_model_turn(
     """Replace the previous baseline: each input count already includes history."""
     if turn.usage is None:
         return None
-    messages = (*context.messages, ModelMessage("assistant", turn.content))
+    tokens = turn.usage.total_input_tokens
+    messages = context.messages
+    if turn.stop_reason != "max_tokens":
+        messages = (*messages, ModelMessage("assistant", turn.content))
+        tokens += turn.usage.output_tokens
     return ContextTokenMeasurement(
-        tokens=turn.usage.total_input_tokens + turn.usage.output_tokens,
+        tokens=tokens,
         message_count=len(messages),
         messages_fingerprint=_messages_fingerprint(messages),
         header_estimate=_header_estimate(context, tools, estimator),
@@ -138,6 +142,8 @@ class ContextBudgetPolicy:
     pressure_trigger_ratio: float = 0.80
     protected_recent_tokens: int = 16_000
     max_tool_result_tokens: int = 16_000
+    compaction_output_tokens: int = 32_768
+    compaction_summary_tokens: int = 4_096
 
     @property
     def hard_input_tokens(self) -> int:

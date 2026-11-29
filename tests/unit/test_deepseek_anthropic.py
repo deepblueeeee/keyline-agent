@@ -9,7 +9,10 @@ from anthropic.types import Message
 from keyline_agent.inputs import EphemeralSecretStore
 from keyline_agent.memory.workspace import append_memory, read_memory
 from keyline_agent.models.base import ToolDefinition
-from keyline_agent.models.deepseek_anthropic import DeepSeekAnthropicModel
+from keyline_agent.models.deepseek_anthropic import (
+    DEEPSEEK_MAX_OUTPUT_TOKENS,
+    DeepSeekAnthropicModel,
+)
 from keyline_agent.models.errors import ModelProtocolError, ModelProviderError
 from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelUsage
 from keyline_agent.runtime.dependencies import resolve_text_dependency
@@ -20,7 +23,7 @@ from keyline_agent.runtime.state import Run, RunStatus, Session
 from keyline_agent.storage.sqlite import SQLiteStateStore
 from keyline_agent.tools import create_default_registry
 from keyline_agent.tools.secret_command import SecretCommandRunner
-from tests.history_support import TEST_AGENT_SPEC, fresh_store, run_async
+from tests.history_support import TEST_AGENT_SPEC, fresh_store, history, run_async
 
 
 class FakeMessages:
@@ -84,6 +87,74 @@ async def test_normalizes_thinking_text_and_tool_use() -> None:
     assert request["system"] == "system"
     assert request["tools"][0]["name"] == "read_file"
     assert "run_id" not in request["messages"][0]
+
+
+@run_async
+async def test_request_output_budget_overrides_default_up_to_provider_limit() -> None:
+    reply = {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Done"}]}
+    client = FakeClient([reply, reply, reply])
+    model = DeepSeekAnthropicModel(api_key="canary", client=client, max_tokens=512)
+    context = ModelContext("system", ())
+    for override in (None, 32_768, DEEPSEEK_MAX_OUTPUT_TOKENS + 1):
+        await model.complete(replace(context, max_tokens=override), ())
+    assert model.max_tokens == 512
+    assert [request["max_tokens"] for request in client.messages.requests] == [
+        512, 32_768, DEEPSEEK_MAX_OUTPUT_TOKENS,
+    ]
+
+
+@pytest.mark.parametrize("with_tools", [False, True])
+@run_async
+async def test_truncated_turn_is_retried_without_storing_output_or_running_tools(
+    tmp_path: Path, with_tools: bool,
+) -> None:
+    content = [{"type": "text", "text": "Partial reply"}]
+    if with_tools:
+        content.extend([
+            {
+                "type": "tool_use", "id": "discard", "name": "write_file",
+                "input": {"path": "unwanted.txt", "content": "Do not write this"},
+            },
+            {"type": "tool_use", "id": "incomplete", "name": "write_file"},
+        ])
+    client = FakeClient([
+        {
+            "stop_reason": "max_tokens", "content": content,
+            "usage": {
+                "input_tokens": 70, "output_tokens": 512, "cache_read_input_tokens": 30,
+            },
+        },
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Done"}]},
+    ])
+    session = Session(workspace=tmp_path)
+    store = fresh_store(tmp_path, session)
+    run = Run(session_id=session.session_id, agent_spec_id=TEST_AGENT_SPEC.spec_id)
+    diagnostics: list[str] = []
+    await start_run(
+        session, run, DeepSeekAnthropicModel(api_key="canary", client=client, max_tokens=512),
+        create_default_registry(lambda _cwd, _argv: True),
+        request="Inspect", store=store, agent_spec=TEST_AGENT_SPEC, emit=diagnostics.append,
+    )
+
+    assert store.load_run(run.run_id).status is RunStatus.COMPLETED
+    assert store.load_run(run.run_id).model_turns == 2
+    assert not (tmp_path / "unwanted.txt").exists()
+    goal, guidance, final = history(store, session)
+    assert [message.role for message in (goal, guidance, final)] == ["user", "user", "assistant"]
+    assert "tool calls were discarded" in guidance.content[0]["text"]
+    assert final.content == ({"type": "text", "text": "Done"},)
+    before, retry = client.messages.requests
+    assert retry["messages"][:-1] == before["messages"]
+    assert {k: v for k, v in retry.items() if k != "messages"} == {
+        k: v for k, v in before.items() if k != "messages"
+    }
+    assert any(
+        "output_tokens=512" in line and "cache_read_tokens=30" in line for line in diagnostics
+    )
+    checkpoint = store.load_context_checkpoint(run.context_scope_id)
+    assert checkpoint is not None and checkpoint.token_measurement is not None
+    assert checkpoint.token_measurement.tokens == 100
+    assert checkpoint.token_measurement.message_count == 1
 
 
 @run_async

@@ -27,7 +27,7 @@ from keyline_agent.runtime.agents import child_agent_specs, main_agent_spec
 from keyline_agent.runtime.delegation import DelegationRuntime, continue_delegation
 from keyline_agent.runtime.errors import UserCancelledError
 from keyline_agent.runtime.loop import start_run
-from keyline_agent.runtime.recovery import resume_run, update_paused_step_limit
+from keyline_agent.runtime.recovery import resume_paused_run, resume_run
 from keyline_agent.runtime.runs import create_child_run
 from keyline_agent.runtime.secret_dependencies import resolve_secret_dependency
 from keyline_agent.runtime.state import (
@@ -1203,7 +1203,7 @@ async def test_cleanup_waits_for_bound_reviewer_then_runs_automatically(
     if paused:
         blocked = await case.restart_batch(ScriptedModel([]), lambda _: pytest.fail("Paused child"))
         assert blocked.status is RunStatus.WAITING and deferred.path.is_dir()
-        update_paused_step_limit(case.session, reviewer, 2, store=case.store)
+        resume_paused_run(case.session, reviewer, max_steps=2, store=case.store)
     reader = ScriptedModel([done()] if paused else [read, done()])
     parent_model = ScriptedModel([done()])
     resumed = await case.restart_batch(parent_model, lambda _: reader)

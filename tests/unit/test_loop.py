@@ -13,7 +13,7 @@ from keyline_agent.runtime.dependencies import resolve_text_dependency
 from keyline_agent.runtime.errors import UserCancelledError
 from keyline_agent.runtime.loop import continue_run, start_run
 from keyline_agent.runtime.persistence import RunStore
-from keyline_agent.runtime.recovery import resume_run, update_paused_step_limit
+from keyline_agent.runtime.recovery import resume_paused_run, resume_run
 from keyline_agent.runtime.runs import create_followup_run
 from keyline_agent.runtime.secret_dependencies import resolve_secret_dependency
 from keyline_agent.runtime.state import (
@@ -236,7 +236,7 @@ async def test_step_limit_is_owned_by_run(tmp_path: Path) -> None:
     assert restored.error is None
     original = tuple(store.read_messages(run.context_scope_id))
 
-    update_paused_step_limit(session, restored, 2, store=store)
+    resume_paused_run(session, restored, max_steps=2, store=store)
     restored = store.load_run(run.run_id)
     assert restored.status is RunStatus.RUNNING
     await resume_run(

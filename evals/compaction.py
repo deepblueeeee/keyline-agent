@@ -15,7 +15,7 @@ from typing import Any
 
 from keyline_agent.config.provider import DeepSeekConfig, read_deepseek_api_key
 from keyline_agent.context.budget import ContextBudgetPolicy, compact_json
-from keyline_agent.context.compaction import CompactionResult
+from keyline_agent.context.compaction import COMPACTION_ATTEMPTS, CompactionResult
 from keyline_agent.context.errors import ContextPressureError
 from keyline_agent.context.state import SequencedMessage
 from keyline_agent.models.base import ModelAdapter, close_model
@@ -44,10 +44,10 @@ HISTORICAL_CAPTURE = "Historical compaction capture. Use its archived evaluator 
 
 async def generate(
     sample: dict[str, Any], model: ModelAdapter, artifact: Path, *, model_name: str | None = None,
-) -> dict[str, Any]:
+) -> list[dict[str, Any]]:
     """Run the real preparation path with a fixed recent-token budget on a public fixture."""
     artifact.touch(mode=0o600, exist_ok=False)
-    observer = BudgetedModel(model, artifact, 1, model_name=model_name)
+    observer = BudgetedModel(model, artifact, COMPACTION_ATTEMPTS, model_name=model_name)
     policy = ContextBudgetPolicy(
         reserved_output_tokens=2048,
         pressure_trigger_ratio=0,
@@ -76,11 +76,14 @@ async def generate(
         except (ContextPressureError, ModelProtocolError, ModelProviderError):
             if observer.requests == 0:
                 raise
-    (record,) = read_records(artifact)
-    record.update(sample=sample["id"], facts=sample["facts"],
-                  protected_recent_tokens=policy.protected_recent_tokens)
-    artifact.write_text(compact_json(record) + "\n", encoding="utf-8")
-    return record
+    records = read_records(artifact)
+    for record in records:
+        record.update(sample=sample["id"], facts=sample["facts"],
+                      protected_recent_tokens=policy.protected_recent_tokens)
+    artifact.write_text(
+        "".join(compact_json(record) + "\n" for record in records), encoding="utf-8",
+    )
+    return records
 
 
 def _consistency(response: Any) -> dict[str, Any] | None:
@@ -155,7 +158,8 @@ async def score_record(
 
     output = event.get("output")
     if output is None:
-        return {**result, "status": "invalid_or_failed",
+        status = "truncated" if event.get("outcome") == "truncated" else "invalid_or_failed"
+        return {**result, "status": status,
                 "error": event.get("response_error") or record.get("error")}
     try:
         parsed = CompactionResult.from_turn(ModelTurn(
@@ -246,9 +250,7 @@ async def run(args: argparse.Namespace) -> dict[str, Any]:
         artifact = args.output.with_suffix(".capture.jsonl")
         compactor = connect(args.compaction_model)
         try:
-            records = [
-                await generate(sample, compactor, artifact, model_name=args.compaction_model)
-            ]
+            records = await generate(sample, compactor, artifact, model_name=args.compaction_model)
         finally:
             await close_model(compactor)
     else:

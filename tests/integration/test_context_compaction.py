@@ -11,17 +11,90 @@ import pytest
 from keyline_agent.context import ContextBudgetPolicy
 from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.base import ToolDefinition
-from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn, ToolCall
+from keyline_agent.models.protocol import (
+    ModelContext,
+    ModelMessage,
+    ModelTurn,
+    ModelUsage,
+    ToolCall,
+)
 from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.dependencies import resolve_text_dependency
 from keyline_agent.runtime.loop import continue_run, start_run
-from keyline_agent.runtime.recovery import resume_run
+from keyline_agent.runtime.recovery import resume_paused_run, resume_run
 from keyline_agent.runtime.runs import create_followup_run
 from keyline_agent.runtime.state import PlanStatus, PlanStep, Run, RunStatus, Session, ToolResult
 from keyline_agent.storage.errors import StorageError
 from keyline_agent.storage.sqlite import SQLiteStateStore
 from keyline_agent.tools.registry import ToolBinding, ToolRegistry
 from tests.history_support import TEST_AGENT_SPEC, compaction_turn, fresh_store, history, run_async
+
+
+@pytest.mark.parametrize("fits_without_compaction", [False, True])
+@run_async
+async def test_truncated_compaction_preserves_context_and_can_resume(
+    tmp_path: Path, fits_without_compaction: bool,
+) -> None:
+    policy = ContextBudgetPolicy(
+        context_window_tokens=9000,
+        reserved_output_tokens=500 if fits_without_compaction else 4500,
+        pressure_trigger_ratio=0.5,
+        protected_recent_tokens=150,
+    )
+    agent = replace(TEST_AGENT_SPEC, default_budget=policy)
+    session = Session(workspace=tmp_path)
+    store = fresh_store(tmp_path, session)
+    run = Run(session_id=session.session_id, agent_spec_id=agent.spec_id)
+    goal = "HEAD " + "original " * 1800 + " TAIL"
+    truncated = ModelTurn(
+        ({"type": "text", "text": '{"working_memory": "interrupted'},),
+        stop_reason="max_tokens", usage=ModelUsage(6100, 300, 0, 0),
+    )
+    done = ModelTurn(({"type": "text", "text": "Done"},), stop_reason="end_turn")
+    model = ScriptedModel([truncated, truncated] + ([done] if fits_without_compaction else []))
+    diagnostics: list[str] = []
+    await start_run(
+        session, run, model, ToolRegistry(), request=goal, store=store,
+        agent_spec=agent, emit=diagnostics.append,
+    )
+    initial, retry, *ordinary = model.contexts
+    assert initial.max_tokens is not None and 0 < initial.max_tokens <= 9000
+    assert retry.max_tokens is not None and 0 < retry.max_tokens <= initial.max_tokens
+    assert initial.system_prompt == retry.system_prompt
+    assert initial.messages == retry.messages[:-1]
+    assert "proposal was truncated" in retry.messages[-1].content[0]["text"]
+    assert sum("output_tokens=300" in line for line in diagnostics) == 2
+    saved = store.load_context_checkpoint(run.context_scope_id)
+    assert saved is not None and saved.compaction is None
+    assert history(store, session)[0].content[0]["text"] == goal
+
+    if fits_without_compaction:
+        assert run.status is RunStatus.COMPLETED and run.model_turns == 1
+        (request,) = ordinary
+        assert request.max_tokens is None
+        assert request.messages == tuple(history(store, session)[:-1])
+        return
+
+    assert run.status is RunStatus.PAUSED and run.model_turns == 0
+    assert run.error == "Compaction output truncated after retries"
+    assert len(history(store, session)) == 1
+    reopened = SQLiteStateStore(store.database_path)
+    restored_session = reopened.load_session(session.session_id)
+    restored = reopened.load_run(run.run_id)
+    resume_paused_run(restored_session, restored, store=reopened)
+    model = ScriptedModel([truncated, compaction_turn("Original history"), done])
+    await resume_run(
+        restored_session, restored, model, ToolRegistry(), store=reopened, agent_spec=agent,
+    )
+    assert model.contexts[:2] == [initial, retry]
+    assert model.contexts[2].max_tokens is None
+    assert "Original history" in str(model.contexts[2].messages)
+    assert restored.status is RunStatus.COMPLETED and restored.model_turns == 1
+    assert restored.error is None
+    committed = reopened.load_context_checkpoint(run.context_scope_id)
+    assert committed is not None and committed.compaction is not None
+    assert committed.compaction.working_memory == "Original history"
+    assert len(history(reopened, restored_session)) == 2
 
 
 @run_async

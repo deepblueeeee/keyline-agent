@@ -4,6 +4,7 @@ import os
 import shutil
 import subprocess
 from contextlib import closing
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock
 
@@ -34,7 +35,7 @@ from keyline_agent.models.protocol import (  # noqa: E402
 )
 from keyline_agent.models.scripted import ScriptedModel  # noqa: E402
 from keyline_agent.runtime.agents import main_agent_spec  # noqa: E402
-from keyline_agent.runtime.recovery import resume_run, update_paused_step_limit  # noqa: E402
+from keyline_agent.runtime.recovery import resume_paused_run, resume_run  # noqa: E402
 from keyline_agent.storage.sqlite import SQLiteStateStore  # noqa: E402
 from keyline_agent.tools.registry import ToolRegistry  # noqa: E402
 from tests.history_support import compaction_turn  # noqa: E402
@@ -333,17 +334,43 @@ def test_trial_records_committed_compaction_and_uses_fresh_state(
     done = ModelTurn(
         ({"type": "text", "text": "done"},), stop_reason="end_turn", usage=ModelUsage(70, 5, 0, 10),
     )
+    truncated_compaction = ModelTurn((), stop_reason="max_tokens", usage=ModelUsage(250, 120, 0, 0))
+    discarded = ToolCall("discarded", "read_file", {"path": "x.py"})
+    truncated_turn = ModelTurn(({
+        "type": "tool_use", "id": discarded.id, "name": discarded.name,
+        "input": discarded.arguments,
+    },), (discarded,), "max_tokens", ModelUsage(55, 25, 0, 5))
     for number in (1, 2):
         trial = tmp_path / f"trial-{number}"
         trial.mkdir()
-        model = ScriptedModel([compaction_turn("The old investigation is complete."), done])
+        proposal = compaction_turn("The old investigation is complete.")
+        turns = [proposal, done] if number == 1 else [
+            truncated_compaction, replace(proposal, usage=ModelUsage(260, 65, 0, 1)),
+            truncated_turn, done,
+        ]
+        model = ScriptedModel(turns)
         stats = asyncio.run(swebench_run.run_agent(
             workspace, "Recorded investigation " * 180, "scripted", model, trial, BUDGET,
         ))
         assert stats["status"] == "completed"
-        assert stats["model_requests"] == 2 and stats["model_turns"] == 1
-        assert stats["compactions"] == {"committed": 1}
-        compaction, agent = read_records(trial / "usage.jsonl")
+        assert stats["model_requests"] == len(turns) and stats["model_turns"] == number
+        records = read_records(trial / "usage.jsonl")
+        if number == 1:
+            assert stats["compactions"] == {"committed": 1}
+            compaction, agent = records
+        else:
+            assert stats["compactions"] == {"truncated": 1, "committed": 1}
+            cut_compaction, compaction, cut_agent, agent = records
+            assert [row["request"] for row in records] == [1, 2, 3, 4]
+            assert stats["responses_with_usage"] == 4 and stats["tool_calls"] == {}
+            assert stats["usage"] == dict(
+                input_tokens=635, output_tokens=215, cache_write_tokens=0, cache_read_tokens=16,
+            )
+            assert cut_compaction["compaction"]["outcome"] == "truncated"
+            assert cut_compaction["compaction"]["output"] is None
+            assert "after_input_estimate" not in cut_compaction["compaction"]
+            assert cut_agent["stop_reason"] == "max_tokens"
+            assert "tool_decision" not in cut_agent
         assert [compaction["purpose"], agent["purpose"]] == ["compaction", "agent"]
         event = compaction["compaction"]
         assert event["format"] == COMPACTION_FORMAT and event["outcome"] == "committed"
@@ -360,10 +387,11 @@ def test_trial_records_committed_compaction_and_uses_fresh_state(
         report.write_text(json.dumps({"instance_id": INSTANCE_ID, "agent": stats}))
         metrics = build_report(report)["sections"][EFFICIENCY]
         assert metrics["Compaction · committed"]["value"] == 1
+        assert metrics["Compaction · truncated"]["value"] == number - 1
         assert metrics["Compaction · active input before (estimated tokens)"]["value"] == (
             event["before_input_estimate"]
         )
-        assert metrics["Agent run · output_tokens"]["value"] is None  # partial usage stays N/A
+        assert metrics["Agent run · output_tokens"]["value"] == (None if number == 1 else 215)
         with pytest.raises(ValueError, match="fresh Trial state"):
             asyncio.run(swebench_run.run_agent(
                 workspace, "repeat", "scripted", model, trial, BUDGET,
@@ -515,7 +543,7 @@ Path('/tmp/task1b-marker').write_text('container-local state')
             run = store.load_run(stats["run_id"])
             session = store.load_session(run.session_id)
             assert session.workspace == Path("/testbed") == workspace.path
-            update_paused_step_limit(session, run, 4, store=store)
+            resume_paused_run(session, run, max_steps=4, store=store)
             with closing(DockerWorkspace(
                 client, task["base_commit"], image=spec.instance_image_key
             )) as restored:

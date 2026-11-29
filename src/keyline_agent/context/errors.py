@@ -9,3 +9,7 @@ class ContextStateError(KeylineError):
 
 class ContextPressureError(Exception):
     """Context pressure cannot be resolved with a usable compaction."""
+
+
+class CompactionOutputTruncated(ContextPressureError):
+    """Compaction needs another attempt before the agent can continue."""

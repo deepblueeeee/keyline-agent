@@ -17,6 +17,8 @@ from keyline_agent.models.protocol import (
     ToolCall,
 )
 
+DEEPSEEK_MAX_OUTPUT_TOKENS = 393_216
+
 
 class DeepSeekAnthropicModel:
     def __init__(
@@ -52,7 +54,10 @@ class DeepSeekAnthropicModel:
         try:
             response = await self._client.messages.create(
                 model=self.model,
-                max_tokens=self.max_tokens,
+                max_tokens=min(
+                    self.max_tokens if context.max_tokens is None else context.max_tokens,
+                    DEEPSEEK_MAX_OUTPUT_TOKENS,
+                ),
                 system=context.system_prompt,
                 messages=[message.as_dict() for message in context.messages],
                 tools=[tool.as_anthropic() for tool in tools],
@@ -85,6 +90,12 @@ def _as_mapping(value: Any, description: str) -> Mapping[str, Any]:
 
 def _normalize_response(response: Any) -> ModelTurn:
     payload = _as_mapping(response, "message")
+    raw_stop_reason = payload.get("stop_reason")
+    stop_reason = raw_stop_reason if isinstance(raw_stop_reason, str) else None
+    usage = _normalize_usage(payload.get("usage"))
+    if stop_reason == "max_tokens":
+        return ModelTurn((), stop_reason=stop_reason, usage=usage)
+
     raw_content = payload.get("content")
     if not isinstance(raw_content, list) or not raw_content:
         raise ModelProtocolError("DeepSeek returned an empty message")
@@ -115,20 +126,21 @@ def _normalize_response(response: Any) -> ModelTurn:
             tool_calls.append(ToolCall(call_id, name, dict(arguments)))
         content.append(block)
 
-    raw_stop_reason = payload.get("stop_reason")
-    stop_reason = raw_stop_reason if isinstance(raw_stop_reason, str) else None
-    usage = None
-    if payload.get("usage") is not None:
-        raw_usage = _as_mapping(payload["usage"], "usage")
-        cache_write = raw_usage.get("cache_creation_input_tokens")
-        cache_read = raw_usage.get("cache_read_input_tokens")
-        try:
-            usage = ModelUsage(
-                input_tokens=raw_usage["input_tokens"],
-                output_tokens=raw_usage["output_tokens"],
-                cache_write_tokens=0 if cache_write is None else cache_write,
-                cache_read_tokens=0 if cache_read is None else cache_read,
-            )
-        except (KeyError, ValueError):
-            raise ModelProtocolError("DeepSeek returned invalid token usage") from None
     return ModelTurn(tuple(content), tuple(tool_calls), stop_reason, usage)
+
+
+def _normalize_usage(value: Any) -> ModelUsage | None:
+    if value is None:
+        return None
+    raw_usage = _as_mapping(value, "usage")
+    cache_write = raw_usage.get("cache_creation_input_tokens")
+    cache_read = raw_usage.get("cache_read_input_tokens")
+    try:
+        return ModelUsage(
+            input_tokens=raw_usage["input_tokens"],
+            output_tokens=raw_usage["output_tokens"],
+            cache_write_tokens=0 if cache_write is None else cache_write,
+            cache_read_tokens=0 if cache_read is None else cache_read,
+        )
+    except (KeyError, ValueError):
+        raise ModelProtocolError("DeepSeek returned invalid token usage") from None

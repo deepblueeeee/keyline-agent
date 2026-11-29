@@ -32,15 +32,21 @@ if TYPE_CHECKING:
     from keyline_agent.runtime.delegation import DelegationRuntime
 
 
-def update_paused_step_limit(session: Session, run: Run, limit: int, *, store: RunStore) -> None:
-    """Save a new limit and make the paused run runnable if it has room to continue."""
+def resume_paused_run(
+    session: Session, run: Run, *, store: RunStore, max_steps: int | None = None,
+) -> None:
+    """Make a paused run runnable if its cumulative step limit allows it."""
     if run.session_id != session.session_id or run.status is not RunStatus.PAUSED:
-        raise AgentLoopError("Only a paused run in this session can change its step limit")
-    if limit < 0:
-        raise ValueError("max_steps must be >= 0")
-    run.max_steps = limit
-    if limit == 0 or run.model_turns < limit:
+        raise AgentLoopError("Only a paused run in this session can be resumed")
+    if max_steps is not None:
+        if max_steps < 0:
+            raise ValueError("max_steps must be >= 0")
+        run.max_steps = max_steps
+    if not run.max_steps or run.model_turns < run.max_steps:
+        run.error = None
         run.transition(RunStatus.RUNNING)
+    elif max_steps is None:
+        return
     store.checkpoint_run(session, run)
 
 

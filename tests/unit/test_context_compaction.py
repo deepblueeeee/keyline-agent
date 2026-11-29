@@ -255,8 +255,7 @@ async def test_invalid_tool_round_leaves_history_untouched(
         ([ModelTurn(({"type": "text", "text": '{"working_memory":"x","handoff":{}}'},),
                     stop_reason="end_turn")],
          ContextPressureError, "invalid Working Memory or Handoff"),
-        ([replace(compaction_turn(), stop_reason="max_tokens")],
-         ContextPressureError, "complete text response"),
+        ([compaction_turn("x" * 2500)], ContextPressureError, "exceeds its retained token limit"),
         ([compaction_turn("x" * 3800)], ContextPressureError, "did not reduce"),
         ([compaction_turn("x" * 12_000)], ContextPressureError, "exceeds the hard"),
     ],
@@ -266,6 +265,7 @@ async def test_failed_compaction_does_not_commit(
     tmp_path: Path, turns: list[ModelTurn], error: type[Exception], match: str,
 ) -> None:
     session, run, manager = setup_context(tmp_path)
+    manager.policy = replace(manager.policy, compaction_summary_tokens=2048)
     ingest(manager, session, (message("old " * 850), message("new")))
     model = ScriptedModel(turns)
     before = manager.build(session, run)

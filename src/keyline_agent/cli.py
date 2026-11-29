@@ -55,7 +55,7 @@ from keyline_agent.runtime.loop import (
 )
 from keyline_agent.runtime.persistence import RunStore
 from keyline_agent.runtime.progress import RunReporter, current_run, format_run_message
-from keyline_agent.runtime.recovery import resume_run, update_paused_step_limit
+from keyline_agent.runtime.recovery import resume_paused_run, resume_run
 from keyline_agent.runtime.runs import (
     create_followup_run,
     create_initial_run,
@@ -389,7 +389,12 @@ async def _process_current_run(
     if run.parent_run_id is not None:
         run = store.load_run(run.parent_run_id)
     if run.status is RunStatus.PAUSED:
-        print(format_run_message(run, "Adjust the turn limit with resume --max-steps."))
+        message = "Use resume to try again."
+        if run.max_steps and run.model_turns >= run.max_steps:
+            message = "Adjust the turn limit with resume --max-steps."
+        if run.error:
+            message = f"{run.error}. {message}"
+        print(format_run_message(run, message))
         return _WAITING_EXIT_CODE, run
     if run.status not in {RunStatus.WAITING, RunStatus.RUNNING}:
         return _print_terminal_run(run), run
@@ -572,18 +577,17 @@ async def _resume_session(args: argparse.Namespace) -> int:
         raise KeylineError(f"Repository directory does not exist: {session.workspace}")
     run_id = getattr(args, "run_id", None)
     limit = getattr(args, "max_steps", None)
-    if run_id is not None and limit is None:
-        raise KeylineError("--run-id requires --max-steps")
-    if limit is not None:
-        paused = [
-            run for run in store.list_runs(session.session_id)
-            if run.status is RunStatus.PAUSED and (run_id is None or run.run_id == run_id)
-        ]
+    paused = [
+        run for run in store.list_runs(session.session_id)
+        if run.status is RunStatus.PAUSED and (run_id is None or run.run_id == run_id)
+    ]
+    if limit is not None or run_id is not None:
         if not paused:
             raise KeylineError("No matching paused run in this session")
         if len(paused) > 1:
             raise KeylineError("More than one run is paused. Select one with --run-id")
-        update_paused_step_limit(session, paused[0], limit, store=store)
+    for paused_run in paused:
+        resume_paused_run(session, paused_run, store=store, max_steps=limit)
     await run_blocking(lambda: reclaim_session_worktrees(session, store, WorktreeManager(), print))
     settings = load_runtime_settings()
     _announce_approval_mode(settings.approval_mode)
@@ -861,6 +865,7 @@ def _show_config(_args: argparse.Namespace) -> int:
     print(f"max_tokens = {settings.provider.max_tokens}")
     print("\n[context]")
     print(f"context_window_tokens = {settings.context.context_window_tokens}")
+    print(f"compaction_output_tokens = {settings.context.compaction_output_tokens}")
     print("\n[scheduler]")
     print(f"max_model_requests = {settings.max_model_requests}")
     print("\n[approval]")
@@ -893,7 +898,7 @@ def _parser() -> argparse.ArgumentParser:
     resume_parser = subparsers.add_parser("resume", help="resume a durable session")
     resume_parser.add_argument("session_id", help="durable session ID")
     resume_parser.add_argument("--max-steps", type=_step_limit, help="total turns (0 = unlimited)")
-    resume_parser.add_argument("--run-id", help="paused Run to update with --max-steps")
+    resume_parser.add_argument("--run-id", help="select a specific paused Run")
     resume_parser.set_defaults(handler=_resume_session)
 
     list_parser = subparsers.add_parser("list", help="list durable sessions")

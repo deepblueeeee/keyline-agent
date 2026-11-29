@@ -15,7 +15,7 @@ from keyline_agent.runtime.agents import AgentSpec, child_agent_specs
 from keyline_agent.runtime.delegation import DelegationRuntime, continue_delegation
 from keyline_agent.runtime.dependencies import resolve_text_dependency
 from keyline_agent.runtime.loop import continue_run, start_run
-from keyline_agent.runtime.recovery import resume_run
+from keyline_agent.runtime.recovery import resume_paused_run, resume_run
 from keyline_agent.runtime.state import Run, RunStatus, Session
 from keyline_agent.storage.sqlite import SQLiteStateStore
 from keyline_agent.tools import create_default_registry
@@ -367,6 +367,44 @@ async def test_waiting_child_hands_off_and_resumes_parent_after_restart(tmp_path
     assert len(store.list_runs(session.session_id)) == 2
     assert _child_result(store, restored_parent)["summary"] == "Found module A"
     assert "Found module A" in resumed_model.contexts[0].messages[-1].content[0]["content"]
+
+
+@run_async
+async def test_paused_child_joins_once_after_truncation_and_restart(tmp_path: Path) -> None:
+    call = ToolCall("delegate-1", "delegate", {"agent_spec_id": "explorer", "goal": "Investigate"})
+    truncated = replace(_final("Discarded"), stop_reason="max_tokens")
+    session, store, parent, main, _, parent_model, _, registry, delegation = _setup(
+        tmp_path, [_tool_turn(call)], [truncated, truncated],
+    )
+    await start_run(
+        session, parent, parent_model, registry, request="Task", store=store,
+        agent_spec=main, delegation=delegation,
+    )
+    child = store.list_runs(session.session_id)[1]
+    assert parent.status is RunStatus.WAITING
+    assert child.status is RunStatus.PAUSED and child.model_turns == 2
+    assert len(tuple(store.read_messages(parent.context_scope_id))) == 2
+
+    reopened = SQLiteStateStore(store.database_path)
+    session = reopened.load_session(session.session_id)
+    child = reopened.load_run(child.run_id)
+    resume_paused_run(session, child, store=reopened)
+    resumed_child = ScriptedModel([_final("Child finished")])
+    delegated = DelegationRuntime(
+        delegation.agent_specs, lambda _: resumed_child, ActiveContextManagers(),
+    )
+    resumed_parent = ScriptedModel([_final("Parent finished")])
+    parent = reopened.load_run(parent.run_id)
+    await continue_delegation(
+        session, parent, resumed_parent, registry, store=reopened,
+        agent_spec=main, delegation=delegated,
+    )
+    assert parent.status is RunStatus.COMPLETED
+    completed = reopened.load_run(child.run_id)
+    assert completed.status is RunStatus.COMPLETED and completed.model_turns == 3
+    assert len(reopened.list_runs(session.session_id)) == 2
+    assert _child_result(reopened, parent)["summary"] == "Child finished"
+    assert len(tuple(reopened.read_messages(parent.context_scope_id))) == 4
 
 
 @run_async

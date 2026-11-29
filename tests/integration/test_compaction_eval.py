@@ -281,7 +281,7 @@ def test_sample_generates_one_compaction_request(
 ) -> None:
     model = ScriptedModel([compaction_turn("Source edited. Tests pending.")])
     path = tmp_path / "capture.jsonl"
-    record = asyncio.run(compaction.generate(sample, model, path, model_name="scripted"))
+    (record,) = asyncio.run(compaction.generate(sample, model, path, model_name="scripted"))
     event = record["compaction"]
     assert compaction.read_records(path) == [record]
     assert len(model.contexts) == 1
@@ -295,3 +295,25 @@ def test_sample_generates_one_compaction_request(
     }[sample["id"]]
     assert source["messages_to_compress"] + source["retained_messages"] == sample["messages"]
     assert record["facts"] == sample["facts"]
+
+
+def test_sample_records_truncated_attempt_without_judging_it(tmp_path: Path) -> None:
+    sample = json.loads(compaction.SAMPLES.read_text())[0]
+    model = ScriptedModel([
+        ModelTurn((), stop_reason="max_tokens", usage=ModelUsage(100, 250, 0, 0)),
+        compaction_turn("Source edited. Tests pending."),
+    ])
+    path = tmp_path / "capture.jsonl"
+    truncated, proposal = asyncio.run(compaction.generate(sample, model, path))
+    assert compaction.read_records(path) == [truncated, proposal]
+    assert [truncated["request"], proposal["request"]] == [1, 2]
+    assert truncated["sample"] == proposal["sample"] == sample["id"]
+    assert truncated["compaction"]["output"] is None
+    assert proposal["compaction"]["output"] is not None
+    judge = ScriptedModel([])
+    scored = asyncio.run(compaction.score_record(truncated, judge, ""))
+    assert scored["status"] == "truncated" and scored["runtime_outcome"] == "truncated"
+    assert scored["compaction"]["requests"] == 1
+    assert scored["compaction"]["usage"]["output_tokens"] == 250
+    assert scored["judge"]["requests"] == 0
+    assert judge.contexts == []
