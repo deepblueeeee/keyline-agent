@@ -52,7 +52,9 @@ COMPACTION_POLICY = ContextBudgetPolicy(
 async def create_session(
     store: SQLiteStateStore, session: Session, emit: Callable[[str], None] = print,
 ) -> None:
-    checkpoint = await run_blocking(lambda: initial_context_checkpoint(session.workspace, emit))
+    checkpoint = await run_blocking(
+        lambda: initial_context_checkpoint(session.workspace, ContextBudgetPolicy(), emit)
+    )
     store.create_session(session, initial_checkpoint=checkpoint)
 
 
@@ -281,7 +283,7 @@ async def test_waiting_on_memory_lock_allows_other_run_to_write(
     else:
         await create_session(store, session)
         if phase == "compaction":
-            goal = LONG_GOAL
+            goal = "extra detail " * 30 + LONG_GOAL
             # Keep tool definitions out of the intentionally small compaction budget.
             agent = replace(TEST_AGENT_SPEC, default_budget=COMPACTION_POLICY, allowed_tools=set())
             model = ScriptedModel([compaction_turn(), DONE])

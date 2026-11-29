@@ -135,7 +135,6 @@ def resolve_secret_dependency(
                 "text": (
                     "A requested Secret dependency is now available through its "
                     "opaque handle. The Secret value is not included here.\n"
-                    f"Dependency ID: {dependency.dependency_id}\n"
                     f"Secret handle: {handle.secret_handle}\n"
                     f"Purpose: {handle.purpose}\n"
                     f"Consumer: {handle.consumer}\n"
@@ -150,19 +149,28 @@ def resolve_secret_dependency(
 
 def reissue_lost_secret_dependencies(
     run: Run, availability: SecretAvailability
-) -> bool:
+) -> ModelMessage | None:
     """Replace persisted AVAILABLE handles whose process-local values were lost."""
     if run.status not in {RunStatus.RUNNING, RunStatus.WAITING}:
-        return False
-    changed = False
+        return None
+    lost = []
     for handle in tuple(run.secret_handles):
         if handle.status is not SecretHandleStatus.AVAILABLE:
             continue
         if availability.contains_secret(handle.secret_handle):
             continue
         _reissue_request(run, handle, keep_handle=False)
-        changed = True
+        lost.append(handle.secret_handle)
 
-    if changed and run.status is RunStatus.RUNNING:
+    if not lost:
+        return None
+    if run.status is RunStatus.RUNNING:
         run.transition(RunStatus.WAITING)
-    return changed
+    return ModelMessage("user", ({
+        "type": "text",
+        "text": (
+            "[Keyline runtime] These Secret handles were lost and are no longer usable: "
+            + ", ".join(lost)
+            + ". A replacement handle will be provided when available."
+        ),
+    },), run.run_id)

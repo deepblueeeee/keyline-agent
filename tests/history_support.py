@@ -66,6 +66,10 @@ def initial_prompt(context: ModelContext) -> str:
     )
 
 
+def working_directory(context: ModelContext) -> Path:
+    return Path(json.loads(context.system_prompt.rsplit("\n\nWorkspace\n", 1)[1]))
+
+
 def ingest(
     manager: AgentContextManager,
     session: Session,

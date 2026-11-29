@@ -766,10 +766,12 @@ def test_interactive_session_creates_followup_run_with_full_history(
         runs[0].run_id,
         runs[0].run_id,
         runs[1].run_id,
+        runs[1].run_id,
     ]
     assert messages[0].content[0]["text"] == first_request
     assert messages[1].content[0]["text"] == "first result"
     assert messages[2].content[0]["text"] == second_request
+    assert "starts a new task" in messages[3].content[0]["text"]
     assert "Earlier tasks" not in second_model.contexts[0].system_prompt
 
 

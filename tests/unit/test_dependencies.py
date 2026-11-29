@@ -67,7 +67,8 @@ def test_resolving_dependency_appends_a_separate_continuation_message(
     continuation = messages[-1].content[0]
     assert messages[-1].run_id == run.run_id
     assert continuation["type"] == "text"
-    assert dependency_id in continuation["text"]
+    assert dependency_id not in continuation["text"]
+    assert run.dependencies[0].prompt in continuation["text"]
     assert "深蓝色" in continuation["text"]
     assert sum(
         block.get("tool_use_id") == "ask-1"

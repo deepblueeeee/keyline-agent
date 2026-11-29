@@ -132,7 +132,6 @@ async def test_delegation_runs_child_to_completion_with_private_context(tmp_path
     assert "Find the parser" not in parent_model.contexts[1].system_prompt
     assert "Parser is in parser.py" not in parent_model.contexts[1].system_prompt
     assert _child_result(store, parent) == {
-        "run_id": child.run_id,
         "agent_spec_id": "explorer",
         "status": "completed",
         "summary": "Parser is in parser.py",

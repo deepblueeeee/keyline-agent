@@ -538,7 +538,7 @@ async def _run_real(args: argparse.Namespace) -> int:
     model = _create_real_model(main_spec.model_name)
     try:
         initial_checkpoint = await run_blocking(
-            lambda: initial_context_checkpoint(workspace, print)
+            lambda: initial_context_checkpoint(workspace, main_spec.default_budget, print)
         )
         store.create_session(session, initial_checkpoint=initial_checkpoint)
         initialize_run(session, run, args.request, store=store, agent_spec=main_spec)
@@ -818,7 +818,7 @@ async def _run_demo(_args: argparse.Namespace) -> int:
         )
         store = SQLiteStateStore(Path(temporary) / "demo.db")
         initial_checkpoint = await run_blocking(
-            lambda: initial_context_checkpoint(workspace, print)
+            lambda: initial_context_checkpoint(workspace, demo_spec.default_budget, print)
         )
         store.create_session(session, initial_checkpoint=initial_checkpoint)
         await start_run(

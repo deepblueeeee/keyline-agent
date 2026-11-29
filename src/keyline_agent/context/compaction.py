@@ -26,13 +26,18 @@ descriptions of what happened. Keep useful file paths and artifact references fo
 Do not add events or facts. Use only old_working_memory and messages_to_compress as historical
 sources for this field.
 
-handoff: Write a fresh handoff for the next agent using all sections, including retained_messages.
-Prefer current runtime state and later messages over older summaries. Separate observations,
+handoff: Write a fresh handoff for the current task using all sections, including retained_messages.
+A new-task marker identifies the preceding user request as the start of the current task.
+Treat earlier tasks as background. Prefer current runtime state and later messages over older
+summaries. Separate observations,
 failed attempts and unverified claims. Include the objective and deliverables, constraints,
 current state, findings and file locations, decisions and reasons, pitfalls and failed approaches,
 next actions, and verification already performed or still needed. Do not invent details.
 Runtime preserves the exact plan separately. Explain progress and next actions without copying
 the full plan or changing step statuses.
+Runtime also preserves exact Secret handles separately. Only the current available_secrets
+list identifies usable handles. Describe remaining credential-related work without copying
+handles into Working Memory or Handoff.
 Use transcript offsets to order events. If the two message sections overlap at the boundary,
 they contain different parts of the same message.
 

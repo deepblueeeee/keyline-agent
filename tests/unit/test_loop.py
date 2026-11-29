@@ -439,6 +439,7 @@ async def test_followup_run_receives_complete_prior_protocol_history(tmp_path: P
         first.run_id,
         first.run_id,
         second.run_id,
+        second.run_id,
     ]
     assert messages[1].content[0]["type"] == "thinking"
     assert messages[1].content[1]["id"] == "read"
@@ -486,7 +487,8 @@ async def test_text_dependency_closes_tool_call_before_continuation(tmp_path: Pa
     assert immediate_result["type"] == "tool_result"
     assert immediate_result["tool_use_id"] == "ask-color"
     assert immediate_result["is_error"] is False
-    assert run.dependencies[0].dependency_id in immediate_result["content"]
+    assert "Waiting for user input" in immediate_result["content"]
+    assert run.dependencies[0].dependency_id not in immediate_result["content"]
     wait_tool = next(tool for tool in first_model.tool_sets[0] if tool.name == "wait_for_text")
     assert wait_tool.input_schema["required"] == ["prompt"]
     assert "API keys" in wait_tool.description
@@ -518,7 +520,8 @@ async def test_text_dependency_closes_tool_call_before_continuation(tmp_path: Pa
     continuation = context.messages[-1].content[0]
     assert continuation["type"] == "text"
     assert "navy" in continuation["text"]
-    assert resumed_run.dependencies[0].dependency_id in continuation["text"]
+    assert resumed_run.dependencies[0].prompt in continuation["text"]
+    assert resumed_run.dependencies[0].dependency_id not in continuation["text"]
     assert sum(
         block.get("tool_use_id") == "ask-color"
         for message in context.messages

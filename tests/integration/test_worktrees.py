@@ -46,7 +46,7 @@ from keyline_agent.tools.registry import ToolBinding
 from keyline_agent.tools.secret_command import SecretCommandRunner
 from keyline_agent.worktrees import manager as git_worktrees
 from keyline_agent.worktrees.manager import WorktreeError, WorktreeManager
-from tests.history_support import initial_prompt, run_async
+from tests.history_support import initial_prompt, run_async, working_directory
 
 
 def git(repo: Path, *args: str) -> str:
@@ -172,7 +172,7 @@ async def test_worktree_child_reads_original_workspace_memory_and_cannot_write(
     assert case.parent.status is RunStatus.COMPLETED
     (child_run,) = case.children()
     assert child_run.status is RunStatus.COMPLETED
-    assert Path(child.contexts[0].workspace) != case.repo
+    assert working_directory(child.contexts[0]) != case.repo
     tools = {item.name for item in child.tool_sets[0]}
     assert "read_memory" in tools and not tools & {"append_memory", "edit_memory"}
     assert child.contexts[0].messages[0].content[0]["text"] == (
@@ -197,7 +197,7 @@ async def test_parallel_implementers_and_read_only_worktree_review(tmp_path: Pat
 
     class Implementer:
         async def complete(self, context: ModelContext, tools: tuple[ToolDefinition, ...]):
-            path = Path(context.workspace)
+            path = working_directory(context)
             names = {tool.name for tool in tools}
             assert "write_file" in names and "delegate" not in names
             request = initial_prompt(context)
@@ -234,7 +234,7 @@ async def test_parallel_implementers_and_read_only_worktree_review(tmp_path: Pat
             use_main = initial_prompt(context) == "default"
             expected = "base" if use_main else "impl-1"
             assert expected in context.messages[-1].content[0]["content"]
-            assert Path(context.workspace) == (case.repo if use_main else seen["impl-1"])
+            assert working_directory(context) == (case.repo if use_main else seen["impl-1"])
             return done()
 
     class Main:
@@ -509,7 +509,7 @@ async def test_resume_with_one_saved_child_and_another_with_partial_edits(tmp_pa
     assert result.status is RunStatus.COMPLETED
     assert [run.run_id for run in case.children()] == [first.run_id, second.run_id]
     assert len(model.contexts) == 1
-    assert Path(model.contexts[0].workspace) == second_tree.path
+    assert working_directory(model.contexts[0]) == second_tree.path
     resumed = case.store.load_worktree(second.run_id)
     assert resumed is not None and resumed.status is WorktreeStatus.SAVED
     assert resumed.path == second_tree.path and resumed.branch == second_tree.branch
@@ -617,7 +617,7 @@ async def test_reviewer_resumes_with_original_worktree_binding(tmp_path: Path) -
     model = ScriptedModel([turn(ToolCall("read", "read_file", {"path": "shared.txt"})), done()])
     await case.restart_batch(ScriptedModel([done()]), lambda _: model)
     assert case.children()[1].run_id == reviewer.run_id
-    assert Path(model.contexts[0].workspace) == tree.path
+    assert working_directory(model.contexts[0]) == tree.path
     assert "unmerged" in model.contexts[-1].messages[-1].content[0]["content"]
     assert not case.results()["review"]["is_error"]
 
@@ -690,7 +690,7 @@ async def test_preparation_and_secret_process_use_bound_workspace(tmp_path: Path
                         "assert os.environ['TEST_API_KEY']; print(Path.cwd())"
                     )],
                 }))
-            assert context.workspace in context.messages[-1].content[0]["content"]
+            assert str(working_directory(context)) in context.messages[-1].content[0]["content"]
             return done()
 
     await case.start(
@@ -879,7 +879,7 @@ async def test_embedded_git_checkout_is_not_saved_as_a_gitlink(tmp_path: Path) -
 
     class Child:
         async def complete(self, context: ModelContext, _tools):
-            nested = Path(context.workspace) / "nested"
+            nested = working_directory(context) / "nested"
             nested.mkdir()
             git(nested, "init", "-b", "main")
             (nested / "source.txt").write_text("independent repository content")
@@ -944,7 +944,7 @@ async def test_worktree_tests_use_its_own_editable_environment(
 
         async def complete(self, context: ModelContext, _tools):
             self.step += 1
-            workspace = Path(context.workspace)
+            workspace = working_directory(context)
             if self.step == 1:
                 return turn(ToolCall("write", "write_file", {
                     "path": f"src/{module}.py", "content": "VALUE = 'child'\n",
@@ -1007,7 +1007,7 @@ async def test_initialized_submodule_update_is_rejected_before_staging(tmp_path:
 
     class Child:
         async def complete(self, context: ModelContext, _tools):
-            git(Path(context.workspace), "update-index", "--cacheinfo",
+            git(working_directory(context), "update-index", "--cacheinfo",
                 f"160000,{new_module_head},dep")
             return done()
 
@@ -1208,11 +1208,11 @@ async def test_cleanup_waits_for_bound_reviewer_then_runs_automatically(
     parent_model = ScriptedModel([done()])
     resumed = await case.restart_batch(parent_model, lambda _: reader)
     assert resumed.status is RunStatus.COMPLETED
-    assert Path(reader.contexts[0].workspace) == deferred.path
+    assert working_directory(reader.contexts[0]) == deferred.path
     assert "kept" in reader.contexts[-1].messages[-1].content[0]["content"]
     assert [b["tool_use_id"] for b in parent_model.contexts[0].messages[-1].content] == ["review"]
     handoff = json.loads(case.results()["review"]["content"])
-    assert handoff["run_id"] == reviewer.run_id
+    assert "run_id" not in handoff
     saved_reviewer = case.store.load_run(reviewer.run_id)
     assert saved_reviewer.status is RunStatus.COMPLETED and saved_reviewer.model_turns == 2
     assert [tool.tool_call_id for tool in saved_reviewer.tool_runs] == ["read"]

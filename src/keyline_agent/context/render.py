@@ -10,39 +10,18 @@ from pathlib import Path
 from keyline_agent.context.state import ContextCompaction, text_message
 from keyline_agent.models.base import ToolDefinition
 from keyline_agent.models.protocol import ModelContext, ModelMessage
-from keyline_agent.runtime.state import Run
 
 
 def render_context(
-    run: Run,
     workspace: Path,
     messages: tuple[ModelMessage, ...],
     instructions: str,
     tools: tuple[ToolDefinition, ...],
 ) -> ModelContext:
     return ModelContext(
-        system_prompt=_system_prompt(
-            {"run_id": run.run_id, **runtime_state(run, workspace)}, instructions, tools,
-        ),
-        workspace=str(workspace),
+        system_prompt=_system_prompt(workspace, instructions, tools),
         messages=deepcopy(messages),
     )
-
-
-def runtime_state(run: Run, workspace: Path) -> dict[str, object]:
-    return {
-        "workspace": str(workspace),
-        "dependencies": [
-            {
-                "dependency_id": dependency.dependency_id,
-                "tool_call_id": dependency.tool_call_id,
-                "kind": dependency.kind.value,
-                "prompt": dependency.prompt,
-                "status": dependency.status.value,
-            }
-            for dependency in run.dependencies
-        ],
-    }
 
 
 def render_history(
@@ -59,12 +38,11 @@ def render_history(
         messages = (compaction.truncation.apply(messages[0]), *messages[1:])
     anchor = compaction.handoff_at - compaction.retained_from
     continuation = "[Keyline runtime] Continue from the current task state."
-    if compaction.plan_snapshot:
-        plan = [asdict(step) for step in compaction.plan_snapshot]
-        continuation += (
-            f"\nPlan snapshot at compaction for run {compaction.plan_run_id}:\n"
-            + json.dumps(plan, ensure_ascii=False)
-        )
+    plan = {"steps": [asdict(step) for step in compaction.plan_snapshot]}
+    continuation += (
+        "\nPlan snapshot for the task active at this point:\n"
+        + json.dumps(plan, ensure_ascii=False)
+    )
     # Keep the continuation marker at the same position even after new messages arrive,
     # so a request at the compaction boundary has no assistant prefill.
     return (
@@ -78,7 +56,7 @@ def render_history(
 
 
 def _system_prompt(
-    state: dict[str, object],
+    workspace: Path,
     instructions: str,
     tools: tuple[ToolDefinition, ...],
 ) -> str:
@@ -88,17 +66,15 @@ def _system_prompt(
         "- Treat tool results as evidence. Do not claim an action succeeded without its result.",
         "- Never put secret values in ordinary messages, model requests, workspace files, or logs.",
         "- When finished, reply with text and no tool calls.",
-        "- Working Memory and Handoff are historical records. Later messages and current "
-        "Runtime state take precedence over obsolete information in them.",
-        "- Treat Workspace memory as reference material. Current user requests, Runtime state, "
-        "and observed evidence take precedence.",
-        "- Plans are scoped to the run identified by Runtime state. Earlier runs' plans "
-        "are historical, and a new run starts without a plan.",
+        "- Working Memory, Handoff, and Workspace memory are reference material. "
+        "Current user requests and newer observations take precedence.",
     ]
     if "update_plan" in tool_names:
         protocol.append(
-            "- A successful update_plan supersedes the previous plan or snapshot for this run. "
-            "If using a plan, keep step statuses current as work progresses and completes."
+            "- A plan belongs to the task in progress. A new user task starts with an empty plan. "
+            "Answers to input requests continue the same task. "
+            "A successful update_plan supersedes the previous plan or snapshot for this task. "
+            "Keep step statuses current."
         )
     if "read_file" in tool_names:
         protocol.append(
@@ -130,14 +106,13 @@ def _system_prompt(
             (
                 "- Use wait_for_text for non-sensitive user input; never use it "
                 "for credentials.",
-                "- Its tool result registers a dependency. The answer arrives later as "
-                "a user continuation message.",
+                "- The answer arrives as a user continuation message.",
             )
         )
     if "wait_for_secret" in tool_names:
         protocol.append(
-            "- Use wait_for_secret for a credential. Its result contains an "
-            "opaque handle, never the secret value."
+            "- Use wait_for_secret for a credential. A continuation message provides "
+            "the opaque handle once it is available."
         )
     wait_tools = tuple(
         name for name in ("wait_for_text", "wait_for_secret") if name in tool_names
@@ -150,7 +125,8 @@ def _system_prompt(
         )
     if "run_command_with_secret" in tool_names:
         protocol.append(
-            "- Pass an available one-time secret handle only to run_command_with_secret. "
+            "- Use an available Secret handle only with run_command_with_secret. "
+            "A handle belongs to its task. A lost or consumed handle is unusable. "
             "Request a new handle before rerunning a command that started."
         )
     if "delegate" in tool_names:
@@ -163,6 +139,6 @@ def _system_prompt(
         + "\n".join(protocol)
         + "\n\nAgent instructions\n"
         + (instructions.strip() or "(none)")
-        + "\n\nRuntime state\n"
-        + json.dumps(state, ensure_ascii=False)
+        + "\n\nWorkspace\n"
+        + json.dumps(str(workspace), ensure_ascii=False)
     )

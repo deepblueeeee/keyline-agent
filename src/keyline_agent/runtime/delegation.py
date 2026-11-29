@@ -152,6 +152,7 @@ def _child_result_block(
     if child.workspace_binding.worktree_owner_id == child.run_id:
         tree = store.load_worktree(child.run_id)
         if tree is not None:
+            result["run_id"] = child.run_id
             result["worktree"] = {
                 "path": str(tree.path), "branch": tree.branch,
                 "status": tree.status.value, "commit": tree.saved_commit,
@@ -242,7 +243,7 @@ def _ensure_children(
                 ModelMessage("user", ({"type": "text", "text": task.goal},), run_id=child.run_id),
             )
             initial_checkpoint = initial_context_checkpoint(
-                session.workspace, bind_reporter(emit, child),
+                session.workspace, task.spec.default_budget, bind_reporter(emit, child),
             )
             if record is None:
                 try:

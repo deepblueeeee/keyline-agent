@@ -7,7 +7,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from keyline_agent.context import ContextPressureError
+from keyline_agent.context import ContextBudgetPolicy, ContextPressureError
 from keyline_agent.context.manager import ActiveContextManagers, AgentContextManager
 from keyline_agent.context.state import ContextCheckpoint
 from keyline_agent.errors import KeylineError
@@ -82,10 +82,14 @@ def _load_memory_snapshot(workspace: Path, emit: EmitCallback, *, operation: str
         return None
 
 
-def initial_context_checkpoint(workspace: Path, emit: EmitCallback) -> ContextCheckpoint:
-    """Sample live memory before persisting a new scope, in a blocking worker."""
+def initial_context_checkpoint(
+    workspace: Path, policy: ContextBudgetPolicy, emit: EmitCallback,
+) -> ContextCheckpoint:
+    """Pin the new scope's projection limit and read its live memory in a blocking worker."""
     memory = _load_memory_snapshot(workspace, emit, operation="initialization")
-    return ContextCheckpoint(memory_snapshot=memory or "")
+    return ContextCheckpoint(
+        max_tool_result_tokens=policy.max_tool_result_tokens, memory_snapshot=memory or "",
+    )
 
 
 def _tool_allowed(run: Run, name: str, allowed_tools: frozenset[str]) -> bool:
@@ -300,26 +304,10 @@ def _create_wait_dependencies(
         dependency, handle = item
         run.add_dependency(dependency)
         dependencies.append(dependency)
-        if handle is None:
-            results.append(
-                ToolResult(
-                    ok=True,
-                    stdout=f"Registered text dependency {dependency.dependency_id}",
-                )
-            )
-        else:
+        if handle is not None:
             run.add_secret_handle(dependency, handle)
-            results.append(
-                ToolResult(
-                    ok=True,
-                    stdout=(
-                        f"Registered Secret dependency {dependency.dependency_id}\n"
-                        f"Secret handle: {handle.secret_handle}\n"
-                        f"Consumer: {handle.consumer}\n"
-                        f"Environment variable: {handle.environment_variable}"
-                    ),
-                )
-            )
+        waiting_for = "a Secret" if handle is not None else "user input"
+        results.append(ToolResult(ok=True, stdout=f"Waiting for {waiting_for}."))
     _append_tool_results(pending_messages, run, calls, tuple(results))
     run.transition(RunStatus.WAITING)
     return tuple(dependencies)
@@ -340,6 +328,12 @@ async def _run_turns(
 ) -> Run:
     scheduler = scheduler or (delegation.scheduler if delegation else CooperativeScheduler())
     model = scheduler.model(model)
+    if secret_command_runner is not None:
+        notice = reissue_lost_secret_dependencies(run, secret_command_runner)
+        if notice is not None:
+            _checkpoint(session, run, store, context_manager, [notice])
+            emit("A process-local Secret was lost and must be entered again.")
+            return run
     worktrees = delegation.worktrees if delegation is not None else WorktreeManager()
     tree = bound_worktree(session, run, store)
     if tree is not None:
@@ -576,7 +570,13 @@ def initialize_run(
     session.workspace = session.workspace.resolve()
     run.transition(RunStatus.RUNNING)
     prompt = ModelMessage("user", ({"type": "text", "text": request},), run.run_id)
-    store.create_run(session, run, (prompt,))
+    messages = [prompt]
+    if run.previous_run_id is not None:
+        messages.append(ModelMessage("user", ({
+            "type": "text",
+            "text": "[Keyline runtime] The preceding request starts a new task with no plan.",
+        },), run.run_id))
+    store.create_run(session, run, tuple(messages))
 
 
 async def start_run(
@@ -644,10 +644,11 @@ def prepare_run_for_resume(
     if tail is not None and tail.role == "assistant":
         # Recovery owns prerequisites for an unfinished tool turn, even before a ToolRun exists.
         return False
-    changed = reissue_lost_secret_dependencies(run, secret_command_runner)
-    if changed:
-        store.checkpoint_run(session, run)
-    return changed
+    notice = reissue_lost_secret_dependencies(run, secret_command_runner)
+    if notice is None:
+        return False
+    store.checkpoint_run(session, run, (notice,))
+    return True
 
 
 async def continue_run(

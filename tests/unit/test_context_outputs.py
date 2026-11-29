@@ -10,6 +10,7 @@ from keyline_agent.artifacts import open_text_artifact
 from keyline_agent.config import DeepSeekConfig
 from keyline_agent.context import (
     ContextBudgetPolicy,
+    ContextCheckpoint,
     ContextPressureError,
     estimate_model_context,
 )
@@ -217,7 +218,7 @@ async def test_loop_externalizes_large_result_but_persists_complete_result(
     )
     session, run = _session_run(tmp_path)
     store = SQLiteStateStore(tmp_path / "keyline.db")
-    store.create_session(session)
+    store.create_session(session, initial_checkpoint=ContextCheckpoint(max_tool_result_tokens=600))
     home = tmp_path / "keyline-agent-home"
     monkeypatch.setenv("KEYLINE_HOME", str(home))
     manager = AgentContextManager(

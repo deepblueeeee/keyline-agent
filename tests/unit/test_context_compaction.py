@@ -82,16 +82,16 @@ async def test_compaction_rolls_memory_and_replaces_the_anchored_handoff(tmp_pat
     assert request["runtime_state"]["plan"] == [
         {"text": "Verify the parser", "status": "in_progress"},
     ]
-    assert request["runtime_state"]["dependencies"][0]["dependency_id"] == dependency.dependency_id
+    assert "dependencies" not in request["runtime_state"]
     assert "Verify the parser" not in first.system_prompt
     assert first.messages[0].content[0]["text"] == "Working Memory\nEarlier topic discussed"
     assert first.messages[1] == recent
     assert first.messages[2].role == "assistant" and "First snapshot" in str(first.messages[2])
     assert first.messages[-1].role == "user"
-    assert run.run_id in first.messages[-1].content[0]["text"]
-    assert json.loads(first.messages[-1].content[0]["text"].splitlines()[-1]) == [
+    assert run.run_id not in first.messages[-1].content[0]["text"]
+    assert json.loads(first.messages[-1].content[0]["text"].splitlines()[-1]) == {"steps": [
         {"text": "Verify the parser", "status": "in_progress"},
-    ]
+    ]}
     assert manager.message_count(session.context_scope) == 2
     assert len(model.contexts) == 1
 
@@ -112,9 +112,9 @@ async def test_compaction_rolls_memory_and_replaces_the_anchored_handoff(tmp_pat
     assert second.messages[1] == new_messages[1]
     assert "Second snapshot" in str(second.messages[-2])
     assert "First snapshot" not in str(second.messages)
-    assert json.loads(second.messages[-1].content[0]["text"].splitlines()[-1]) == [
+    assert json.loads(second.messages[-1].content[0]["text"].splitlines()[-1]) == {"steps": [
         {"text": "Verify the parser", "status": "completed"},
-    ]
+    ]}
     assert manager.message_count(session.context_scope) == 4
 
 

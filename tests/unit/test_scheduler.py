@@ -13,7 +13,7 @@ from tests.history_support import initial_prompt, run_async
 
 
 def _context(goal: str) -> ModelContext:
-    return ModelContext("instructions", "/tmp", (
+    return ModelContext("instructions", (
         ModelMessage("user", ({"type": "text", "text": goal},), "scripted"),
     ))
 

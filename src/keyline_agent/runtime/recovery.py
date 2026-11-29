@@ -22,10 +22,7 @@ from keyline_agent.runtime.loop import (
 )
 from keyline_agent.runtime.persistence import RunStore
 from keyline_agent.runtime.scheduler import CooperativeScheduler
-from keyline_agent.runtime.secret_dependencies import (
-    reissue_lost_secret_dependencies,
-    request_pending_tool_secrets,
-)
+from keyline_agent.runtime.secret_dependencies import request_pending_tool_secrets
 from keyline_agent.runtime.state import Run, RunStatus, Session
 from keyline_agent.tools import DELEGATE_TOOL, SECRET_WAIT_TOOL, TEXT_WAIT_TOOL
 from keyline_agent.tools.registry import ToolRegistry
@@ -122,11 +119,6 @@ async def resume_run(
                 _checkpoint(session, run, store, manager, pending)
                 raise
             _checkpoint(session, run, store, manager, pending)
-            if secret_command_runner is not None and reissue_lost_secret_dependencies(
-                run, secret_command_runner
-            ):
-                store.checkpoint_run(session, run)
-                return run
         elif message.role != "user":
             raise AgentLoopError("Running run has invalid model history")
         return await _run_turns(

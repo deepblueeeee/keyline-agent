@@ -92,9 +92,9 @@ async def test_secret_dependency_and_command_complete_without_model_leak(
     assert len(handle.secret_handle) > 30
     immediate = history(state_store, session)[-1].content[0]
     assert immediate["tool_use_id"] == wait_call.id
-    assert handle.secret_handle in immediate["content"]
-    assert handle.consumer in immediate["content"]
-    assert handle.environment_variable in immediate["content"]
+    assert "Waiting for a Secret" in immediate["content"]
+    assert handle.secret_handle not in immediate["content"]
+    assert dependency.dependency_id not in immediate["content"]
     wait_definition = next(
         tool for tool in first_model.tool_sets[0] if tool.name == "wait_for_secret"
     )
@@ -107,6 +107,9 @@ async def test_secret_dependency_and_command_complete_without_model_leak(
     continuation = resolve_secret_dependency(
         session, run, dependency.dependency_id, canary, writer
     )
+    assert handle.secret_handle in continuation.content[0]["text"]
+    assert handle.consumer in continuation.content[0]["text"]
+    assert handle.environment_variable in continuation.content[0]["text"]
     assert canary not in repr(continuation)
     assert canary.encode() not in state_store.database_path.read_bytes()
 

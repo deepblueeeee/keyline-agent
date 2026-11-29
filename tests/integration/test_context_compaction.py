@@ -31,7 +31,7 @@ async def test_resume_after_compaction_uses_the_saved_view_and_full_transcript(
     policy = ContextBudgetPolicy(
         context_window_tokens=6500,
         reserved_output_tokens=500,
-        pressure_trigger_ratio=0.1,
+        pressure_trigger_ratio=0.09,
         protected_recent_tokens=170,
     )
     agent = replace(TEST_AGENT_SPEC, default_budget=policy)
@@ -107,7 +107,9 @@ async def test_resume_after_compaction_uses_the_saved_view_and_full_transcript(
     )
     assert followup.plan == reopened.load_run(followup.run_id).plan == []
     assert next_model.contexts[0].messages[:len(normal_request.messages)] == normal_request.messages
-    assert followup.run_id in next_model.contexts[0].system_prompt
+    assert next_model.contexts[0].system_prompt == normal_request.system_prompt
+    boundary = next_model.contexts[0].messages[-1].content[0]["text"]
+    assert "starts a new task with no plan" in boundary
     assert reopened.initial_request(followup.run_id) == "Another task"
 
 
@@ -188,7 +190,7 @@ async def test_followup_recovers_two_compactions_after_interrupted_replacement(
 ) -> None:
     policy = ContextBudgetPolicy(
         context_window_tokens=6500, reserved_output_tokens=500,
-        pressure_trigger_ratio=0.15, protected_recent_tokens=170,
+        pressure_trigger_ratio=0.135, protected_recent_tokens=170,
     )
     agent = replace(TEST_AGENT_SPEC, default_budget=policy, allowed_tools=frozenset())
     registry = ToolRegistry()
@@ -251,8 +253,9 @@ async def test_followup_recovers_two_compactions_after_interrupted_replacement(
     assert second_run.status is RunStatus.RUNNING and second_run.model_turns == 0
     assert store.load_context_checkpoint(scope_id) == old_checkpoint
     raw_at_interrupt = tuple(store.read_messages(scope_id))
-    assert len(raw_at_interrupt) == 3
-    assert raw_at_interrupt[-1].message.content[0]["text"] == second_request
+    assert len(raw_at_interrupt) == 4
+    assert raw_at_interrupt[-2].message.content[0]["text"] == second_request
+    assert "starts a new task" in raw_at_interrupt[-1].message.content[0]["text"]
     if interrupt == "checkpoint_write":
         with sqlite3.connect(store.database_path) as connection:
             connection.execute("DROP TRIGGER interrupt_checkpoint")
@@ -275,7 +278,7 @@ async def test_followup_recovers_two_compactions_after_interrupted_replacement(
     assert saved.revision == old_checkpoint.revision + 1
     assert saved.compaction.working_memory == "Rolled memory"
     assert saved.compaction.handoff.current_state == "Second handoff"
-    assert saved.compaction.retained_from == 2 and saved.compaction.handoff_at == 3
+    assert saved.compaction.retained_from == 2 and saved.compaction.handoff_at == 4
     assert saved.compaction.truncation is not None
 
     third_run = create_followup_run(session, store.list_runs(session.session_id))
@@ -290,17 +293,23 @@ async def test_followup_recovers_two_compactions_after_interrupted_replacement(
     third_prompt = ModelMessage(
         "user", ({"type": "text", "text": third_request},), third_run.run_id,
     )
+    third_boundary = third_model.contexts[0].messages[-1]
+    assert third_boundary.run_id == third_run.run_id
+    assert "starts a new task" in third_boundary.content[0]["text"]
     assert third_model.contexts[0].messages == (
-        *resumed.contexts[1].messages, second_reply, third_prompt,
+        *resumed.contexts[1].messages, second_reply, third_prompt, third_boundary,
     )
     assert store.load_context_checkpoint(scope_id) == saved
     raw = tuple(store.read_messages(scope_id))
-    assert raw[:3] == raw_at_interrupt
-    assert [entry.sequence for entry in raw] == list(range(6))
+    assert raw[:4] == raw_at_interrupt
+    assert [entry.sequence for entry in raw] == list(range(8))
     assert [entry.message.run_id for entry in raw] == [
-        first_run.run_id, first_run.run_id, second_run.run_id, second_run.run_id,
-        third_run.run_id, third_run.run_id,
+        first_run.run_id, first_run.run_id,
+        second_run.run_id, second_run.run_id, second_run.run_id,
+        third_run.run_id, third_run.run_id, third_run.run_id,
     ]
     assert [entry.message.content[0]["text"] for entry in raw] == [
-        first_request, "Done", second_request, "Done", third_request, "Done",
+        first_request, "Done",
+        second_request, raw_at_interrupt[-1].message.content[0]["text"], "Done",
+        third_request, third_boundary.content[0]["text"], "Done",
     ]

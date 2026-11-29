@@ -1,4 +1,3 @@
-import json
 from copy import deepcopy
 from pathlib import Path
 
@@ -14,13 +13,14 @@ from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.state import (
     Dependency,
     DependencyKind,
+    DependencyStatus,
     PlanStatus,
     PlanStep,
     Run,
     Session,
 )
 from keyline_agent.tools import TEXT_WAIT_TOOL
-from tests.history_support import ingest, run_async
+from tests.history_support import ingest, run_async, working_directory
 
 
 def _session_run(tmp_path: Path) -> tuple[Session, Run]:
@@ -50,14 +50,11 @@ def test_build_preserves_state_and_includes_complete_context(tmp_path: Path) -> 
 
     context = manager.build(session, run)
 
-    assert context.workspace == str(tmp_path)
+    assert working_directory(context) == tmp_path
     assert context.messages == tuple(original_messages)
     assert context.system_prompt.startswith("Harness protocol\n")
-    assert "\n\nAgent instructions\n(none)\n\nRuntime state\n" in context.system_prompt
-    state = json.loads(context.system_prompt.split("\n\nRuntime state\n", 1)[1])
-    assert state["run_id"] == run.run_id
-    assert state["workspace"] == str(tmp_path)
-    assert "plan" not in state
+    assert "\n\nAgent instructions\n(none)\n\nWorkspace\n" in context.system_prompt
+    assert run.run_id not in context.system_prompt
     assert "wait_for_text" not in context.system_prompt
     assert "read_file" not in context.system_prompt
     assert messages == original_messages
@@ -145,7 +142,7 @@ def test_build_is_read_only_and_requires_explicit_ingress(tmp_path: Path) -> Non
     assert messages == original_messages
 
 
-def test_build_snapshots_runtime_state_and_leaves_message_source_intact(tmp_path: Path) -> None:
+def test_build_ignores_dependency_mutation_and_isolates_messages(tmp_path: Path) -> None:
     session, run = _session_run(tmp_path)
     dependency = Dependency(
         tool_call_id="ask",
@@ -160,22 +157,17 @@ def test_build_snapshots_runtime_state_and_leaves_message_source_intact(tmp_path
     manager = AgentContextManager()
     ingest(manager, session, messages)
     context = manager.build(session, run)
-    dependency.prompt = "changed after build"
+    dependency.transition(DependencyStatus.SATISFIED)
 
-    state = json.loads(context.system_prompt.split("\n\nRuntime state\n", 1)[1])
-    assert state["dependencies"] == [{
-        "dependency_id": dependency.dependency_id,
-        "tool_call_id": "ask",
-        "kind": "text",
-        "status": "open",
-        "prompt": "Which version must remain supported?",
-    }]
+    assert dependency.dependency_id not in context.system_prompt
+    assert dependency.prompt not in context.system_prompt
+    assert manager.build(session, run) == context
     assert context.messages == tuple(messages)
     context.messages[0].content[0]["text"] = "provider mutation"
     messages[0].content[0]["text"] = "transcript mutation"
     updated = manager.build(session, run)
     assert updated.messages[0].content[0]["text"] == "request"
-    assert "changed after build" in updated.system_prompt
+    assert updated.system_prompt == context.system_prompt
 
 
 @pytest.mark.parametrize("sequences", [(1,), (0, 0), (0, 2), (0, 1, 0)])

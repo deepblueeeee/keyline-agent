@@ -38,7 +38,7 @@ def text_message(text: str, role: str = "user") -> ModelMessage:
 
 def test_measured_history_new_inputs_and_next_response_correction() -> None:
     estimator = Utf8TokenEstimator()
-    context = ModelContext("system", "/tmp", (text_message("old"),))
+    context = ModelContext("system", (text_message("old"),))
     turn = ModelTurn(({"type": "text", "text": "reply"},), usage=ModelUsage(100, 20, 30, 40))
     measurement = measure_model_turn(context, (), turn, estimator)
     after = replace(context, messages=(*context.messages, text_message("reply", "assistant")))
@@ -74,7 +74,7 @@ def test_measured_history_new_inputs_and_next_response_correction() -> None:
 
 def test_changed_header_is_estimated_without_recounting_measured_history() -> None:
     estimator = Utf8TokenEstimator()
-    context = ModelContext("system", "/tmp", (text_message("old"),))
+    context = ModelContext("system", (text_message("old"),))
     turn = ModelTurn(({"type": "text", "text": "reply"},), usage=ModelUsage(100, 20))
     measurement = measure_model_turn(context, (), turn, estimator)
     after = replace(context, messages=(*context.messages, text_message("reply", "assistant")))
@@ -87,7 +87,7 @@ def test_changed_header_is_estimated_without_recounting_measured_history() -> No
 
 def test_replaced_or_compressed_history_uses_estimate_until_recalibrated() -> None:
     estimator = Utf8TokenEstimator()
-    context = ModelContext("system", "/tmp", (text_message("large history"),))
+    context = ModelContext("system", (text_message("large history"),))
     turn = ModelTurn(({"type": "text", "text": "reply"},), usage=ModelUsage(9000, 200))
     measurement = measure_model_turn(context, (), turn, estimator)
     for messages in (
@@ -106,7 +106,7 @@ def test_replaced_or_compressed_history_uses_estimate_until_recalibrated() -> No
 
 def test_missing_usage_uses_local_estimator() -> None:
     estimator = Utf8TokenEstimator()
-    context = ModelContext("system", "/tmp", (text_message("input"),))
+    context = ModelContext("system", (text_message("input"),))
     turn = ModelTurn(({"type": "text", "text": "reply"},))
     assert measure_model_turn(context, (), turn, estimator) is None
     assert measure_model_context(context, (), estimator, None) == (

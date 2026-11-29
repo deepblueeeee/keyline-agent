@@ -108,7 +108,9 @@ async def run_agent(
     registry, spec = agent_setup(workspace, model_name)
     store = SQLiteStateStore(directory / "state.db")
     session = Session(workspace.path)
-    store.create_session(session, initial_checkpoint=ContextCheckpoint())
+    store.create_session(session, initial_checkpoint=ContextCheckpoint(
+        max_tool_result_tokens=spec.default_budget.max_tool_result_tokens,
+    ))
     run = session.context_scope.new_run(
         sequence=1, model_name=model_name, max_steps=budget.steps, agent_spec_id=spec.spec_id
     )

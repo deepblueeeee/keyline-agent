@@ -19,7 +19,6 @@ TERMINAL_RUN_STATUSES = {
 class ChildRunResult:
     """The durable outcome handed back to a delegating model turn."""
 
-    run_id: str
     agent_spec_id: str
     status: RunStatus
     summary: str | None
@@ -29,7 +28,7 @@ class ChildRunResult:
     def from_run(cls, run: Run) -> ChildRunResult:
         if run.status not in TERMINAL_RUN_STATUSES:
             raise AgentLoopError("A child result requires a terminal run")
-        return cls(run.run_id, run.agent_spec_id, run.status, run.final_summary, run.error)
+        return cls(run.agent_spec_id, run.status, run.final_summary, run.error)
 
 
 def create_child_run(

@@ -302,7 +302,7 @@ def test_requests_are_capped_and_usage_is_written(tmp_path: Path) -> None:
     model = swebench_run.BudgetedModel(ScriptedModel([turn]), path, request_limit=1)
 
     async def run() -> None:
-        context = ModelContext("system", "workspace", ())
+        context = ModelContext("system", ())
         assert await model.complete(context, ()) == turn
         with pytest.raises(ModelProviderError, match="request budget exhausted"):
             await model.complete(context, ())

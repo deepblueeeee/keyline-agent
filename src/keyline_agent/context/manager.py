@@ -11,6 +11,7 @@ from keyline_agent.context.budget import (
     ContextBudgetPolicy,
     TokenEstimator,
     Utf8TokenEstimator,
+    compact_json,
     estimate_model_context,
     measure_model_context,
     measure_model_turn,
@@ -24,11 +25,11 @@ from keyline_agent.context.compaction import (
 )
 from keyline_agent.context.errors import ContextPressureError, ContextStateError
 from keyline_agent.context.projection import project_message
-from keyline_agent.context.render import render_context, render_history, runtime_state
+from keyline_agent.context.render import render_context, render_history
 from keyline_agent.context.state import ContextCheckpoint, ContextCompaction, SequencedMessage
 from keyline_agent.models.base import ModelAdapter, ToolDefinition
 from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn
-from keyline_agent.runtime.state import ContextScope, Run, Session
+from keyline_agent.runtime.state import ContextScope, Run, SecretHandleStatus, Session
 
 
 class AgentContextManager:
@@ -80,13 +81,13 @@ class AgentContextManager:
         instructions: str = "",
         workspace: Path | None = None,
     ) -> ModelContext:
-        """Render the current messages and authoritative Run state."""
+        """Render the current messages with a stable request header."""
         self.bind_scope(run.context_scope_id)
         path = workspace if workspace is not None else run.workspace(session)
         messages = render_history(
             tuple(self._messages or ()), self._compaction, self._memory_snapshot,
         )
-        return render_context(run, path, messages, instructions, tools)
+        return render_context(path, messages, instructions, tools)
 
     async def prepare(
         self,
@@ -126,10 +127,23 @@ class AgentContextManager:
         if not replaced:
             raise ContextPressureError("No history can be compacted within the recent token budget")
 
-        state = runtime_state(run, Path(context.workspace))
-        state["agent_instructions"] = instructions
         plan = tuple(run.plan)
-        state["plan"] = [asdict(step) for step in plan]
+        state: dict[str, object] = {
+            "agent_instructions": instructions,
+            "plan": [asdict(step) for step in plan],
+        }
+        secret_state = None
+        if run.secret_handles and any(tool.name == "run_command_with_secret" for tool in tools):
+            available = [
+                {
+                    "secret_handle": handle.secret_handle,
+                    "purpose": handle.purpose,
+                    "environment_variable": handle.environment_variable,
+                }
+                for handle in run.secret_handles if handle.status is SecretHandleStatus.AVAILABLE
+            ]
+            state["available_secrets"] = available
+            secret_state = "\n\nAvailable Secret handles at compaction: " + compact_json(available)
         retained_from = first + boundary
         request = compaction_request(context, previous, replaced, retained, state, retained_from)
         estimate_before = estimate_model_context(context, tools, self.estimator)
@@ -138,10 +152,14 @@ class AgentContextManager:
             raise ContextPressureError("Compaction input exceeds the hard context limit")
 
         result = CompactionResult.from_turn(await model.complete(request, ()))
+        handoff = result.handoff
+        if secret_state is not None:
+            handoff = replace(handoff, current_state=handoff.current_state + secret_state)
         compaction = ContextCompaction(
-            result.working_memory, result.handoff, retained_from, count, cut,
+            result.working_memory, handoff, retained_from, count, cut,
             plan_snapshot=plan, plan_run_id=run.run_id if plan else None,
         )
+
         def candidate_for(memory: str) -> ModelContext:
             visible = render_history(messages[boundary:], compaction, memory)
             candidate = replace(context, messages=deepcopy(visible))
@@ -193,8 +211,6 @@ class AgentContextManager:
             raise ContextStateError("Context state is already initialized")
         saved = checkpoint or self._saved
         _validate_checkpoint(saved, source_message_count)
-        if saved.source_message_count == 0:
-            saved = replace(saved, max_tool_result_tokens=self.policy.max_tool_result_tokens)
         compaction = saved.compaction
         start = compaction.retained_from if compaction else 0
         messages = self._project(

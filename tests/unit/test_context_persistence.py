@@ -15,6 +15,7 @@ from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.context.state import ContextCompaction, Handoff, TextRetention
 from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.runtime.state import Run, Session
+from keyline_agent.storage.sqlite import SQLiteStateStore
 from tests.history_support import fresh_store, history
 
 
@@ -67,7 +68,9 @@ def test_restore_streams_the_transcript_and_appended_suffix(
 def test_restore_rebuilds_externalized_result_and_reuses_its_path(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     run = Run(session_id=session.session_id, agent_spec_id="test")
-    store = fresh_store(tmp_path, session)
+    policy = ContextBudgetPolicy(max_tool_result_tokens=600)
+    store = SQLiteStateStore(tmp_path / "state.db")
+    store.create_session(session, initial_checkpoint=ContextCheckpoint(max_tool_result_tokens=600))
     original = "line\n" * 1_000
     messages = (
         ModelMessage("user", ({"type": "text", "text": "Run the tool"},), run.run_id),
@@ -90,15 +93,16 @@ def test_restore_rebuilds_externalized_result_and_reuses_its_path(tmp_path: Path
         ),
     )
     appended = store.create_run(session, run, messages)
-    policy = ContextBudgetPolicy(max_tool_result_tokens=600)
     manager = AgentContextManager(policy, Characters())
     manager.ingest_messages(session.context_scope, appended)
     before = manager.build(session, run)
 
-    restored = AgentContextManager(policy, Characters())
+    restored = AgentContextManager(replace(policy, max_tool_result_tokens=10_000), Characters())
+    checkpoint = SQLiteStateStore(store.database_path).load_context_checkpoint(run.context_scope_id)
+    assert checkpoint is not None and checkpoint.source_message_count == 0
     restored.restore(
         session.context_scope,
-        None,
+        checkpoint,
         store.message_count(run.context_scope_id),
         lambda start, end: store.read_messages(run.context_scope_id, start, end),
     )

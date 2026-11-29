@@ -47,7 +47,6 @@ def resolve_text_dependency(
                 "type": "text",
                 "text": (
                     "A requested text dependency has been resolved.\n"
-                    f"Dependency ID: {dependency.dependency_id}\n"
                     f"Question: {dependency.prompt}\n"
                     f"User response: {normalized}\n"
                     "Continue the run using this information."
