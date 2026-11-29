@@ -17,7 +17,7 @@ from keyline_agent.runtime.dependencies import resolve_text_dependency
 from keyline_agent.runtime.loop import continue_run, start_run
 from keyline_agent.runtime.recovery import resume_run
 from keyline_agent.runtime.runs import create_followup_run
-from keyline_agent.runtime.state import Run, RunStatus, Session, ToolResult
+from keyline_agent.runtime.state import PlanStatus, PlanStep, Run, RunStatus, Session, ToolResult
 from keyline_agent.storage.errors import StorageError
 from keyline_agent.storage.sqlite import SQLiteStateStore
 from keyline_agent.tools.registry import ToolBinding, ToolRegistry
@@ -38,7 +38,8 @@ async def test_resume_after_compaction_uses_the_saved_view_and_full_transcript(
     session = Session(workspace=tmp_path)
     store = fresh_store(tmp_path, session)
     goal = "HEAD " + "original " * 130 + " TAIL"
-    run = Run(goal=goal, session_id=session.session_id, agent_spec_id=agent.spec_id)
+    run = Run(session_id=session.session_id, agent_spec_id=agent.spec_id)
+    run.plan = [PlanStep("Verify the checkpoint", PlanStatus.IN_PROGRESS)]
     original = ModelMessage("user", ({"type": "text", "text": goal},), run.run_id)
 
     class InterruptBeforeReply(ScriptedModel):
@@ -56,7 +57,7 @@ async def test_resume_after_compaction_uses_the_saved_view_and_full_transcript(
     model = InterruptBeforeReply([compaction_turn("Earlier original history", state="Checkpoint")])
     with pytest.raises(asyncio.CancelledError):
         await start_run(
-            session, run, model, ToolRegistry(), store=store, agent_spec=agent,
+            session, run, model, ToolRegistry(), request=goal, store=store, agent_spec=agent,
             context_manager=manager,
         )
     assert run.model_turns == 0
@@ -65,6 +66,8 @@ async def test_resume_after_compaction_uses_the_saved_view_and_full_transcript(
     assert checkpoint is not None
     assert checkpoint.compaction is not None
     assert checkpoint.compaction.handoff_at == 1
+    assert checkpoint.compaction.plan_snapshot == tuple(run.plan)
+    assert checkpoint.compaction.plan_run_id == run.run_id
     assert checkpoint.compaction.truncation is not None
     assert checkpoint.token_measurement is None
     normal_request = model.contexts[1]
@@ -80,6 +83,7 @@ async def test_resume_after_compaction_uses_the_saved_view_and_full_transcript(
     restarted_session = reopened.load_session(session.session_id)
     restarted = reopened.load_run(run.run_id)
     assert restarted.status is RunStatus.RUNNING
+    assert restarted.plan == run.plan
     done = ModelTurn(({"type": "text", "text": "Done"},), stop_reason="end_turn")
     resumed_model = ScriptedModel([done])
     await resume_run(
@@ -93,12 +97,24 @@ async def test_resume_after_compaction_uses_the_saved_view_and_full_transcript(
     assert history(reopened, restarted_session) == [
         original, ModelMessage("assistant", done.content, run.run_id),
     ]
+    followup = create_followup_run(restarted_session, reopened.list_runs(session.session_id))
+    next_model = ScriptedModel([done])
+    await start_run(
+        restarted_session, followup, next_model, ToolRegistry(),
+        request="Another task", store=reopened, agent_spec=agent,
+        # Use the default large budget to observe the inherited snapshot before new compaction.
+        context_manager=AgentContextManager(),
+    )
+    assert followup.plan == reopened.load_run(followup.run_id).plan == []
+    assert next_model.contexts[0].messages[:len(normal_request.messages)] == normal_request.messages
+    assert followup.run_id in next_model.contexts[0].system_prompt
+    assert reopened.initial_request(followup.run_id) == "Another task"
 
 
 @run_async
 async def test_compacted_multi_tool_turn_then_wait_and_resume(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
-    run = Run(goal="Collect evidence", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     store = fresh_store(tmp_path, session)
     output = "recorded evidence " * 480
     registry = ToolRegistry()
@@ -133,7 +149,10 @@ async def test_compacted_multi_tool_turn_then_wait_and_resume(tmp_path: Path) ->
             "tool_use",
         ),
     ])
-    await start_run(session, run, first, registry, store=store, agent_spec=spec)
+    await start_run(
+        session, run, first, registry,
+        request="Collect evidence", store=store, agent_spec=spec,
+    )
     assert run.status is RunStatus.WAITING
     assert run.model_turns == 2
     original = tuple(store.read_messages(run.context_scope_id))
@@ -176,12 +195,15 @@ async def test_followup_recovers_two_compactions_after_interrupted_replacement(
     session = Session(workspace=tmp_path)
     store = fresh_store(tmp_path, session)
     first_run = Run(
-        goal="FIRST HEAD " + "x" * 850 + " FIRST MIDDLE " + "y" * 850 + " FIRST TAIL",
         session_id=session.session_id, agent_spec_id=agent.spec_id,
     )
     done = ModelTurn(({"type": "text", "text": "Done"},), stop_reason="end_turn")
     first_model = ScriptedModel([compaction_turn("First memory", state="First handoff"), done])
-    await start_run(session, first_run, first_model, registry, store=store, agent_spec=agent)
+    first_request = "FIRST HEAD " + "x" * 850 + " FIRST MIDDLE " + "y" * 850 + " FIRST TAIL"
+    await start_run(
+        session, first_run, first_model, registry,
+        request=first_request, store=store, agent_spec=agent,
+    )
     assert first_run.status is RunStatus.COMPLETED
     scope_id = first_run.context_scope_id
     old_checkpoint = store.load_context_checkpoint(scope_id)
@@ -193,7 +215,6 @@ async def test_followup_recovers_two_compactions_after_interrupted_replacement(
     session = store.load_session(session.session_id)
     second_run = create_followup_run(
         session, store.list_runs(session.session_id),
-        "SECOND HEAD " + "a" * 850 + " SECOND MIDDLE " + "b" * 850 + " SECOND TAIL",
     )
     assert second_run.previous_run_id == first_run.run_id
     rolled = compaction_turn("Rolled memory", state="Second handoff")
@@ -217,8 +238,12 @@ async def test_followup_recovers_two_compactions_after_interrupted_replacement(
                 BEGIN SELECT RAISE(ABORT, 'interrupted checkpoint'); END
             """)
 
+    second_request = "SECOND HEAD " + "a" * 850 + " SECOND MIDDLE " + "b" * 850 + " SECOND TAIL"
     with pytest.raises(error):
-        await start_run(session, second_run, interrupted, registry, store=store, agent_spec=agent)
+        await start_run(
+            session, second_run, interrupted, registry,
+            request=second_request, store=store, agent_spec=agent,
+        )
     assert len(interrupted.contexts) == 1
     store = SQLiteStateStore(store.database_path)
     session = store.load_session(session.session_id)
@@ -227,7 +252,7 @@ async def test_followup_recovers_two_compactions_after_interrupted_replacement(
     assert store.load_context_checkpoint(scope_id) == old_checkpoint
     raw_at_interrupt = tuple(store.read_messages(scope_id))
     assert len(raw_at_interrupt) == 3
-    assert raw_at_interrupt[-1].message.content[0]["text"] == second_run.goal
+    assert raw_at_interrupt[-1].message.content[0]["text"] == second_request
     if interrupt == "checkpoint_write":
         with sqlite3.connect(store.database_path) as connection:
             connection.execute("DROP TRIGGER interrupt_checkpoint")
@@ -253,13 +278,17 @@ async def test_followup_recovers_two_compactions_after_interrupted_replacement(
     assert saved.compaction.retained_from == 2 and saved.compaction.handoff_at == 3
     assert saved.compaction.truncation is not None
 
-    third_run = create_followup_run(session, store.list_runs(session.session_id), "Next task")
+    third_run = create_followup_run(session, store.list_runs(session.session_id))
     third_model = ScriptedModel([done])
-    await start_run(session, third_run, third_model, registry, store=store, agent_spec=agent)
+    third_request = "Next task"
+    await start_run(
+        session, third_run, third_model, registry,
+        request=third_request, store=store, agent_spec=agent,
+    )
     assert third_run.previous_run_id == second_run.run_id
     second_reply = ModelMessage("assistant", done.content, second_run.run_id)
     third_prompt = ModelMessage(
-        "user", ({"type": "text", "text": third_run.goal},), third_run.run_id,
+        "user", ({"type": "text", "text": third_request},), third_run.run_id,
     )
     assert third_model.contexts[0].messages == (
         *resumed.contexts[1].messages, second_reply, third_prompt,
@@ -273,5 +302,5 @@ async def test_followup_recovers_two_compactions_after_interrupted_replacement(
         third_run.run_id, third_run.run_id,
     ]
     assert [entry.message.content[0]["text"] for entry in raw] == [
-        first_run.goal, "Done", second_run.goal, "Done", third_run.goal, "Done",
+        first_request, "Done", second_request, "Done", third_request, "Done",
     ]

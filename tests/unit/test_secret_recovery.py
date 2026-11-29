@@ -52,13 +52,14 @@ async def test_available_secret_is_reissued_after_process_restart(tmp_path: Path
     state_store = SQLiteStateStore(tmp_path / "state.db")
     first_secret_store = EphemeralSecretStore()
     session = Session(workspace=tmp_path)
-    run = Run(goal="integration", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     state_store.create_session(session)
     await start_run(
         session,
         run,
         ScriptedModel([_secret_wait_turn()]),
         create_default_registry(lambda _cwd, _argv: True),
+        request="integration",
         store=state_store,
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -115,13 +116,14 @@ async def test_lost_secret_and_existing_text_wait_can_both_be_resolved(
     state_store = SQLiteStateStore(tmp_path / "state.db")
     first_secret_store = EphemeralSecretStore()
     session = Session(workspace=tmp_path)
-    run = Run(goal="integration", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     state_store.create_session(session)
     await start_run(
         session,
         run,
         ScriptedModel([_secret_wait_turn()]),
         create_default_registry(lambda _cwd, _argv: True),
+        request="integration",
         store=state_store,
         agent_spec=TEST_AGENT_SPEC,
     )

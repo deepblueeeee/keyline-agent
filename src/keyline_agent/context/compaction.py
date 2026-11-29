@@ -31,6 +31,8 @@ Prefer current runtime state and later messages over older summaries. Separate o
 failed attempts and unverified claims. Include the objective and deliverables, constraints,
 current state, findings and file locations, decisions and reasons, pitfalls and failed approaches,
 next actions, and verification already performed or still needed. Do not invent details.
+Runtime preserves the exact plan separately. Explain progress and next actions without copying
+the full plan or changing step statuses.
 Use transcript offsets to order events. If the two message sections overlap at the boundary,
 they contain different parts of the same message.
 

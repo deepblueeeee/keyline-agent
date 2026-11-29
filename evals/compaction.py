@@ -55,7 +55,6 @@ async def generate(
     )
     session = Session(workspace=Path("/testbed"))
     run = Run(
-        goal=sample["messages"][0]["content"][0]["text"],
         session_id=session.session_id,
         agent_spec_id="eval-compaction",
     )

@@ -110,7 +110,7 @@ async def run_agent(
     session = Session(workspace.path)
     store.create_session(session, initial_checkpoint=ContextCheckpoint())
     run = session.context_scope.new_run(
-        goal, sequence=1, model_name=model_name, max_steps=budget.steps, agent_spec_id=spec.spec_id
+        sequence=1, model_name=model_name, max_steps=budget.steps, agent_spec_id=spec.spec_id
     )
     observed = BudgetedModel(
         model, directory / "usage.jsonl", budget.requests, run_id=run.run_id, model_name=model_name,
@@ -128,6 +128,7 @@ async def run_agent(
                     run,
                     observed,
                     registry,
+                    request=goal,
                     store=store,
                     agent_spec=spec,
                     context_manager=context_manager,

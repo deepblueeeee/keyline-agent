@@ -4,7 +4,7 @@ from pathlib import Path
 import pytest
 
 from keyline_agent.models.base import ToolDefinition
-from keyline_agent.models.protocol import ModelTurn, ToolCall
+from keyline_agent.models.protocol import ModelMessage, ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.agents import AgentSpec
 from keyline_agent.runtime.errors import AgentLoopError, ToolOutcomeUnknownError
@@ -35,6 +35,40 @@ def _final() -> ModelTurn:
     return ModelTurn(content=({"type": "text", "text": "done"},), stop_reason="end_turn")
 
 
+@pytest.mark.parametrize("status", ["in_progress", "invalid"])
+@run_async
+async def test_plan_update_uses_the_same_validation_on_resume(tmp_path: Path, status: str) -> None:
+    store = SQLiteStateStore(tmp_path / "state.db")
+    spec = AgentSpec("test", "scripted", "Verify plan updates.", allowed_tools={"update_plan"})
+    registry = ToolRegistry()
+    steps = [{"text": "Run tests", "status": status}]
+    turn = _turn(ToolCall("plan", "update_plan", {"steps": steps}))
+    initial = Session(tmp_path)
+    store.create_session(initial)
+    original = Run(initial.session_id, spec.spec_id)
+    normal = ScriptedModel([turn, _final()])
+    await start_run(
+        initial, original, normal, registry, request="Test", store=store, agent_spec=spec,
+    )
+
+    resumed = Session(tmp_path)
+    store.create_session(resumed)
+    interrupted = Run(resumed.session_id, spec.spec_id, model_turns=1)
+    interrupted.transition(RunStatus.RUNNING)
+    store.create_run(resumed, interrupted, (
+        ModelMessage("user", ({"type": "text", "text": "Test"},), interrupted.run_id),
+        ModelMessage("assistant", turn.content, interrupted.run_id),
+    ))
+    recovered = store.load_run(interrupted.run_id)
+    replay = ScriptedModel([_final()])
+    await resume_run(resumed, recovered, replay, registry, store=store, agent_spec=spec)
+
+    assert recovered.status is original.status is RunStatus.COMPLETED
+    assert replay.contexts[0].messages[-1].content == normal.contexts[1].messages[-1].content
+    assert bool(recovered.plan) is (status == "in_progress")
+    assert store.load_run(recovered.run_id).plan == original.plan
+
+
 @pytest.mark.parametrize(
     ("policy", "expected_status", "expected_calls"),
     [
@@ -54,7 +88,7 @@ async def test_recovery_replays_only_safe_unknown_tool(
     session = Session(workspace=tmp_path)
     store = SQLiteStateStore(tmp_path / "state.db")
     store.create_session(session)
-    run = Run("test replay", session.session_id, "test")
+    run = Run(session.session_id, "test")
     spec = AgentSpec("test", "scripted", "Test replay.", allowed_tools={"custom"})
     count = 0
 
@@ -76,7 +110,7 @@ async def test_recovery_replays_only_safe_unknown_tool(
     with pytest.raises(KeyboardInterrupt):
         await start_run(
             session, run, ScriptedModel([_turn(ToolCall("call", "custom", {}))]),
-            registry, store=store, agent_spec=spec,
+            registry, request="test replay", store=store, agent_spec=spec,
         )
     persisted = store.load_run(run.run_id)
     assert persisted.status is RunStatus.RUNNING
@@ -117,7 +151,7 @@ async def test_completed_tool_result_survives_interruption_before_protocol_reply
     session = Session(workspace=tmp_path)
     store = SQLiteStateStore(tmp_path / "state.db")
     store.create_session(session)
-    run = Run("test completed result", session.session_id, "test")
+    run = Run(session.session_id, "test")
     spec = AgentSpec("test", "scripted", "Test replay.", allowed_tools={"custom"})
     count = 0
 
@@ -145,7 +179,7 @@ async def test_completed_tool_result_survives_interruption_before_protocol_reply
     with pytest.raises(KeyboardInterrupt):
         await start_run(
             session, run, ScriptedModel([_turn(ToolCall("call", "custom", {}))]),
-            registry, store=store, agent_spec=spec,
+            registry, request="test completed result", store=store, agent_spec=spec,
         )
     monkeypatch.setattr(runtime_loop, "_append_tool_results", original_append)
     persisted = store.load_run(run.run_id)
@@ -163,7 +197,7 @@ async def test_handler_exception_keeps_tool_outcome_unknown(tmp_path: Path) -> N
     session = Session(workspace=tmp_path)
     store = SQLiteStateStore(tmp_path / "state.db")
     store.create_session(session)
-    run = Run("test handler exception", session.session_id, "test")
+    run = Run(session.session_id, "test")
     spec = AgentSpec("test", "scripted", "Test tools.", allowed_tools={"custom"})
 
     def handler(_workspace: Path, _arguments: object) -> ToolResult:
@@ -176,7 +210,7 @@ async def test_handler_exception_keeps_tool_outcome_unknown(tmp_path: Path) -> N
     with pytest.raises(AgentLoopError):
         await start_run(
             session, run, ScriptedModel([_turn(ToolCall("call", "custom", {}))]),
-            registry, store=store, agent_spec=spec,
+            registry, request="test handler exception", store=store, agent_spec=spec,
         )
     persisted = store.load_run(run.run_id)
     assert persisted.status is RunStatus.FAILED
@@ -194,7 +228,7 @@ async def test_cancelled_tool_saves_its_outcome_before_recovery(
     session = Session(workspace=tmp_path)
     store = SQLiteStateStore(tmp_path / "state.db")
     store.create_session(session)
-    run = Run("cancel a tool", session.session_id, "test")
+    run = Run(session.session_id, "test")
     spec = AgentSpec("test", "scripted", "Test cancellation.", allowed_tools={"custom"})
     started = threading.Event()
     release = threading.Event()
@@ -222,7 +256,7 @@ async def test_cancelled_tool_saves_its_outcome_before_recovery(
     ))
     task = asyncio.create_task(start_run(
         session, run, ScriptedModel([_turn(ToolCall("call", "custom", {}))]),
-        registry, store=store, agent_spec=spec,
+        registry, request="cancel a tool", store=store, agent_spec=spec,
     ))
     try:
         assert await asyncio.to_thread(started.wait, 1)
@@ -255,7 +289,7 @@ async def test_cancelling_queued_tool_keeps_it_pending_without_execution(tmp_pat
     session = Session(workspace=tmp_path)
     store = SQLiteStateStore(tmp_path / "state.db")
     store.create_session(session)
-    run = Run("queued tool", session.session_id, "test")
+    run = Run(session.session_id, "test")
     spec = AgentSpec("test", "scripted", "Test queuing.", allowed_tools={"custom"})
     registry = ToolRegistry()
     calls = 0
@@ -272,7 +306,7 @@ async def test_cancelling_queued_tool_keeps_it_pending_without_execution(tmp_pat
     async with scheduler.tool_slot():
         task = asyncio.create_task(start_run(
             session, run, ScriptedModel([_turn(ToolCall("call", "custom", {}))]),
-            registry, store=store, agent_spec=spec, scheduler=scheduler,
+            registry, request="queued tool", store=store, agent_spec=spec, scheduler=scheduler,
         ))
         await asyncio.sleep(0)
         task.cancel()
@@ -296,7 +330,7 @@ async def test_pending_approval_can_be_requested_again_after_recovery(tmp_path: 
     session = Session(workspace=tmp_path)
     store = SQLiteStateStore(tmp_path / "state.db")
     store.create_session(session)
-    run = Run("pending approval", session.session_id, "test")
+    run = Run(session.session_id, "test")
     spec = AgentSpec("test", "scripted", "Test pending approval.", allowed_tools={"custom"})
     started = asyncio.Event()
     preparation_cancelled = asyncio.Event()
@@ -326,6 +360,7 @@ async def test_pending_approval_can_be_requested_again_after_recovery(tmp_path: 
     ))
     task = asyncio.create_task(start_run(
         session, run, ScriptedModel([_turn(ToolCall("call", "custom", {}))]), registry,
+        request="pending approval",
         store=store, agent_spec=spec,
     ))
     await asyncio.wait_for(started.wait(), 1)

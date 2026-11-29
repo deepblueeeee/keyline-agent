@@ -141,8 +141,8 @@ def _delegation_arguments(
             return ToolResult(False, stderr="Only explorer and reviewer can set target_run_id")
         if not isinstance(target, str) or not target.strip():
             return ToolResult(False, stderr="target_run_id must be a non-empty Run ID")
-        return DelegatedTask(spec, goal.strip(), target.strip())
-    return DelegatedTask(spec, goal.strip())
+        return DelegatedTask(spec, goal, target.strip())
+    return DelegatedTask(spec, goal)
 
 
 def _child_result_block(
@@ -207,14 +207,15 @@ def _ensure_children(
                 child.run_id if task.spec.spec_id == "implementer" else task.target_run_id
             )
             if (
-                child.agent_spec_id != task.spec.spec_id or child.goal != task.goal
+                child.agent_spec_id != task.spec.spec_id
+                or store.initial_request(child.run_id) != task.goal
                 or (child.status is not RunStatus.FAILED
                     and child.workspace_binding.worktree_owner_id != expected_owner)
             ):
                 raise AgentLoopError("Stored child does not match its delegation tool call")
         else:
             child = create_child_run(
-                session, runs, parent, task.goal, agent_spec_id=task.spec.spec_id,
+                session, runs, parent, agent_spec_id=task.spec.spec_id,
                 model_name=task.spec.model_name, max_steps=task.spec.default_max_steps,
                 tool_call_id=call.id,
             )
@@ -238,7 +239,7 @@ def _ensure_children(
                 child.transition(RunStatus.FAILED)
 
             messages = (
-                ModelMessage("user", ({"type": "text", "text": child.goal},), run_id=child.run_id),
+                ModelMessage("user", ({"type": "text", "text": task.goal},), run_id=child.run_id),
             )
             initial_checkpoint = initial_context_checkpoint(
                 session.workspace, bind_reporter(emit, child),

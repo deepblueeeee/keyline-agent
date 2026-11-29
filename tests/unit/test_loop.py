@@ -54,11 +54,10 @@ def final_turn(text: str = "done") -> ModelTurn:
 
 
 def _session_run(
-    tmp_path: Path, goal: str, *, max_steps: int = 0
+    tmp_path: Path, *, max_steps: int = 0
 ) -> tuple[Session, Run, RunStore]:
     session = Session(workspace=tmp_path)
     run = Run(
-        goal=goal,
         session_id=session.session_id,
         model_name="scripted",
         max_steps=max_steps,
@@ -89,12 +88,14 @@ class _FailingIngress:
 
 
 def test_checkpoint_clears_committed_pending_before_view_ingress(tmp_path: Path) -> None:
-    session, run, store = _session_run(tmp_path, "persist once")
-    store.create_run(session, run)
+    session, run, store = _session_run(tmp_path)
+    store.create_run(session, run, (
+        ModelMessage("user", ({"type": "text", "text": "initial"},), run.run_id),
+    ))
     pending = [
         ModelMessage(
             role="user",
-            content=({"type": "text", "text": run.goal},),
+            content=({"type": "text", "text": "persist once"},),
             run_id=run.run_id,
         )
     ]
@@ -109,7 +110,7 @@ def test_checkpoint_clears_committed_pending_before_view_ingress(tmp_path: Path)
         )
 
     assert pending == []
-    assert store.message_count(run.context_scope_id) == 1
+    assert store.message_count(run.context_scope_id) == 2
 
 
 @run_async
@@ -124,13 +125,14 @@ async def test_multiple_tools_execute_in_order_and_results_return_to_model(tmp_p
             final_turn("finished"),
         ]
     )
-    session, run, store = _session_run(tmp_path, "copy knowledge")
+    session, run, store = _session_run(tmp_path)
 
     await start_run(
         session,
         run,
         model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="copy knowledge",
         store=store,
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -150,13 +152,14 @@ async def test_unknown_tool_is_structured_failure_and_loop_can_finish(tmp_path: 
     model = ScriptedModel(
         [tool_turn(ToolCall("missing", "not_registered", {})), final_turn()]
     )
-    session, run, store = _session_run(tmp_path, "recover")
+    session, run, store = _session_run(tmp_path)
 
     await start_run(
         session,
         run,
         model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="recover",
         store=store,
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -174,7 +177,7 @@ async def test_mismatched_tool_blocks_fail_run(tmp_path: Path) -> None:
         tool_calls=(ToolCall("b", "read_file", {}),),
         stop_reason="tool_use",
     )
-    session, run, store = _session_run(tmp_path, "bad")
+    session, run, store = _session_run(tmp_path)
 
     with pytest.raises(ModelProtocolError):
         await start_run(
@@ -182,6 +185,7 @@ async def test_mismatched_tool_blocks_fail_run(tmp_path: Path) -> None:
             run,
             ScriptedModel([bad_turn]),
             create_default_registry(lambda _cwd, _argv: True),
+            request="bad",
             store=store,
             agent_spec=TEST_AGENT_SPEC,
         )
@@ -191,7 +195,7 @@ async def test_mismatched_tool_blocks_fail_run(tmp_path: Path) -> None:
 
 @run_async
 async def test_script_exhaustion_fails_run(tmp_path: Path) -> None:
-    session, run, store = _session_run(tmp_path, "bad")
+    session, run, store = _session_run(tmp_path)
 
     with pytest.raises(ModelProviderError):
         await start_run(
@@ -199,6 +203,7 @@ async def test_script_exhaustion_fails_run(tmp_path: Path) -> None:
             run,
             ScriptedModel([]),
             create_default_registry(lambda _cwd, _argv: True),
+            request="bad",
             store=store,
             agent_spec=TEST_AGENT_SPEC,
         )
@@ -208,7 +213,7 @@ async def test_script_exhaustion_fails_run(tmp_path: Path) -> None:
 
 @run_async
 async def test_step_limit_is_owned_by_run(tmp_path: Path) -> None:
-    session, run, store = _session_run(tmp_path, "too long", max_steps=1)
+    session, run, store = _session_run(tmp_path, max_steps=1)
     model = ScriptedModel(
         [
             tool_turn(
@@ -222,7 +227,10 @@ async def test_step_limit_is_owned_by_run(tmp_path: Path) -> None:
     )
 
     registry = create_default_registry(lambda _cwd, _argv: True)
-    await start_run(session, run, model, registry, store=store, agent_spec=TEST_AGENT_SPEC)
+    await start_run(
+        session, run, model, registry,
+        request="too long", store=store, agent_spec=TEST_AGENT_SPEC,
+    )
     restored = store.load_run(run.run_id)
     assert restored.status is RunStatus.PAUSED
     assert restored.error is None
@@ -245,14 +253,15 @@ async def test_step_limit_is_owned_by_run(tmp_path: Path) -> None:
 @run_async
 async def test_run_has_no_default_turn_limit(tmp_path: Path) -> None:
     session = Session(tmp_path)
-    run = Run("Read, then finish", session.session_id, TEST_AGENT_SPEC.spec_id)
+    run = Run(session.session_id, TEST_AGENT_SPEC.spec_id)
     store = fresh_store(tmp_path, session)
     (tmp_path / "source.txt").write_text("example")
     read = tool_turn(ToolCall("read", "read_file", {"path": "source.txt"}))
 
     await start_run(
         session, run, ScriptedModel([read] * 51 + [final_turn()]),
-        create_default_registry(lambda _cwd, _argv: True), store=store, agent_spec=TEST_AGENT_SPEC,
+        create_default_registry(lambda _cwd, _argv: True),
+        request="Read, then finish", store=store, agent_spec=TEST_AGENT_SPEC,
     )
 
     saved = store.load_run(run.run_id)
@@ -263,7 +272,7 @@ async def test_run_has_no_default_turn_limit(tmp_path: Path) -> None:
 @run_async
 async def test_simple_run_can_edit_and_validate_without_a_plan(tmp_path: Path) -> None:
     (tmp_path / "value.txt").write_text("old", encoding="utf-8")
-    session, run, store = _session_run(tmp_path, "replace one value")
+    session, run, store = _session_run(tmp_path)
     model = ScriptedModel(
         [
             tool_turn(ToolCall("read", "read_file", {"path": "value.txt"})),
@@ -296,6 +305,7 @@ async def test_simple_run_can_edit_and_validate_without_a_plan(tmp_path: Path) -
         run,
         model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="replace one value",
         store=store,
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -309,7 +319,7 @@ async def test_simple_run_can_edit_and_validate_without_a_plan(tmp_path: Path) -
 
 @run_async
 async def test_plan_tool_describes_adaptive_planning(tmp_path: Path) -> None:
-    session, run, store = _session_run(tmp_path, "small request")
+    session, run, store = _session_run(tmp_path)
     model = ScriptedModel([final_turn()])
 
     await start_run(
@@ -317,6 +327,7 @@ async def test_plan_tool_describes_adaptive_planning(tmp_path: Path) -> None:
         run,
         model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="small request",
         store=store,
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -331,7 +342,7 @@ async def test_cancelled_tool_closes_protocol_before_run_terminates(tmp_path: Pa
     def cancel(_cwd: Path, _argv: tuple[str, ...]) -> bool:
         raise UserCancelledError("cancelled")
 
-    session, run, store = _session_run(tmp_path, "cancel")
+    session, run, store = _session_run(tmp_path)
     model = ScriptedModel(
         [tool_turn(ToolCall("shell", "run_shell", {"argv": ["true"]}))]
     )
@@ -339,6 +350,7 @@ async def test_cancelled_tool_closes_protocol_before_run_terminates(tmp_path: Pa
     with pytest.raises(UserCancelledError):
         await start_run(
             session, run, model, create_default_registry(cancel),
+            request="cancel",
             store=store, agent_spec=TEST_AGENT_SPEC,
         )
 
@@ -354,7 +366,7 @@ async def test_interrupted_multi_tool_turn_closes_every_call(tmp_path: Path) -> 
     def cancel(_cwd: Path, _argv: tuple[str, ...]) -> bool:
         raise UserCancelledError("cancelled")
 
-    session, run, store = _session_run(tmp_path, "several tools")
+    session, run, store = _session_run(tmp_path)
     calls = (
         ToolCall("write-a", "write_file", {"path": "a.txt", "content": "done"}),
         ToolCall("shell", "run_shell", {"argv": ["true"]}),
@@ -367,6 +379,7 @@ async def test_interrupted_multi_tool_turn_closes_every_call(tmp_path: Path) -> 
             run,
             ScriptedModel([tool_turn(*calls)]),
             create_default_registry(cancel),
+            request="several tools",
             store=store,
             agent_spec=TEST_AGENT_SPEC,
         )
@@ -387,7 +400,7 @@ async def test_interrupted_multi_tool_turn_closes_every_call(tmp_path: Path) -> 
 @run_async
 async def test_followup_run_receives_complete_prior_protocol_history(tmp_path: Path) -> None:
     (tmp_path / "a.txt").write_text("value", encoding="utf-8")
-    session, first, store = _session_run(tmp_path, "inspect")
+    session, first, store = _session_run(tmp_path)
     first_model = ScriptedModel(
         [
             ModelTurn(
@@ -408,13 +421,15 @@ async def test_followup_run_receives_complete_prior_protocol_history(tmp_path: P
     )
     registry = create_default_registry(lambda _cwd, _argv: True)
     await start_run(
-        session, first, first_model, registry, store=store, agent_spec=TEST_AGENT_SPEC
+        session, first, first_model, registry,
+        request="inspect", store=store, agent_spec=TEST_AGENT_SPEC
     )
-    second = create_followup_run(session, [first], "continue")
+    second = create_followup_run(session, [first])
     second_model = ScriptedModel([final_turn("second complete")])
 
     await start_run(
-        session, second, second_model, registry, store=store, agent_spec=TEST_AGENT_SPEC
+        session, second, second_model, registry,
+        request="continue", store=store, agent_spec=TEST_AGENT_SPEC
     )
 
     messages = second_model.contexts[0].messages
@@ -452,7 +467,7 @@ async def test_text_dependency_closes_tool_call_before_continuation(tmp_path: Pa
         ),
         stop_reason="tool_use",
     )
-    session, run, store = _session_run(tmp_path, "style the button")
+    session, run, store = _session_run(tmp_path)
     first_model = ScriptedModel([wait_turn])
 
     await start_run(
@@ -460,6 +475,7 @@ async def test_text_dependency_closes_tool_call_before_continuation(tmp_path: Pa
         run,
         first_model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="style the button",
         store=store,
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -529,7 +545,7 @@ async def test_multiple_waits_resume_only_after_every_dependency_is_resolved(
         ),
         ToolCall("ask-size", "wait_for_text", {"prompt": "Which size?"}),
     )
-    session, run, store = _session_run(tmp_path, "configure the test")
+    session, run, store = _session_run(tmp_path)
     secret_store = EphemeralSecretStore()
     runner = SecretCommandRunner(
         secret_store.consumer(), lambda _cwd, _argv: True
@@ -539,6 +555,7 @@ async def test_multiple_waits_resume_only_after_every_dependency_is_resolved(
         run,
         ScriptedModel([tool_turn(*calls)]),
         create_default_registry(lambda _cwd, _argv: True),
+        request="configure the test",
         store=store,
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -635,13 +652,14 @@ async def test_invalid_wait_rejects_entire_wait_batch(tmp_path: Path) -> None:
             final_turn("recovered"),
         ]
     )
-    session, run, store = _session_run(tmp_path, "choose color")
+    session, run, store = _session_run(tmp_path)
 
     await start_run(
         session,
         run,
         model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="choose color",
         store=store,
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -657,7 +675,7 @@ async def test_invalid_wait_rejects_entire_wait_batch(tmp_path: Path) -> None:
 async def test_wait_and_resolution_are_checkpointed_before_they_are_reported(
     tmp_path: Path,
 ) -> None:
-    session, run, store = _session_run(tmp_path, "choose a color")
+    session, run, store = _session_run(tmp_path)
     wait_model = ScriptedModel(
         [tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which color?"}))]
     )
@@ -678,6 +696,7 @@ async def test_wait_and_resolution_are_checkpointed_before_they_are_reported(
         run,
         wait_model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="choose a color",
         emit=emit,
         store=store,
         agent_spec=TEST_AGENT_SPEC,
@@ -710,7 +729,7 @@ async def test_wait_and_resolution_are_checkpointed_before_they_are_reported(
 @run_async
 async def test_checkpoint_failure_is_not_reclassified_as_run_failure(tmp_path: Path) -> None:
     events: list[str] = []
-    session, run, _unused_store = _session_run(tmp_path, "choose a color")
+    session, run, _unused_store = _session_run(tmp_path)
     store = _FailingMessageStore(tmp_path / "checkpoint-failure.db")
     store.create_session(session)
     model = ScriptedModel(
@@ -723,6 +742,7 @@ async def test_checkpoint_failure_is_not_reclassified_as_run_failure(tmp_path: P
             run,
             model,
             create_default_registry(lambda _cwd, _argv: True),
+            request="choose a color",
             emit=events.append,
             store=store,
             agent_spec=TEST_AGENT_SPEC,
@@ -740,13 +760,14 @@ async def test_mixed_wait_turn_rejects_every_call_without_side_effect(tmp_path: 
         ToolCall("ask", "wait_for_text", {"prompt": "Choose?"}),
     )
     model = ScriptedModel([mixed, final_turn("corrected")])
-    session, run, store = _session_run(tmp_path, "safe")
+    session, run, store = _session_run(tmp_path)
 
     await start_run(
         session,
         run,
         model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="safe",
         store=store,
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -760,7 +781,7 @@ async def test_mixed_wait_turn_rejects_every_call_without_side_effect(tmp_path: 
 
 @run_async
 async def test_model_turn_budget_is_preserved_across_wait(tmp_path: Path) -> None:
-    session, run, store = _session_run(tmp_path, "ask once", max_steps=1)
+    session, run, store = _session_run(tmp_path, max_steps=1)
     model = ScriptedModel(
         [tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Choose?"}))]
     )
@@ -769,6 +790,7 @@ async def test_model_turn_budget_is_preserved_across_wait(tmp_path: Path) -> Non
         run,
         model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="ask once",
         store=store,
         agent_spec=TEST_AGENT_SPEC,
     )

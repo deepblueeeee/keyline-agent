@@ -82,7 +82,7 @@ def test_agent_spec_rejects_invalid_configuration() -> None:
 def test_model_selection_uses_current_spec_for_bound_runs(tmp_path) -> None:
     session = Session(workspace=tmp_path)
     bound = create_initial_run(
-        session, "Continue", model_name="previous-model", max_steps=5,
+        session, model_name="previous-model", max_steps=5,
         agent_spec_id="main",
     )
     current_spec = AgentSpec("main", "current-model", "Continue the work.")
@@ -101,7 +101,6 @@ async def test_resumed_run_uses_current_agent_configuration(tmp_path) -> None:
     store.create_session(session)
     run = create_initial_run(
         session,
-        "Choose a color",
         model_name="old-model",
         max_steps=5,
         agent_spec_id="main",
@@ -114,7 +113,10 @@ async def test_resumed_run_uses_current_agent_configuration(tmp_path) -> None:
         [_tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which color?"}))]
     )
 
-    await start_run(session, run, first_model, registry, store=store, agent_spec=original_spec)
+    await start_run(
+        session, run, first_model, registry,
+        request="Choose a color", store=store, agent_spec=original_spec,
+    )
 
     assert run.status is RunStatus.WAITING
     assert "Old instructions" in first_model.contexts[0].system_prompt
@@ -155,7 +157,6 @@ async def test_agent_tool_allowance_blocks_unexpected_tool_call(tmp_path) -> Non
     store.create_session(session)
     run = create_initial_run(
         session,
-        "Read the workspace",
         model_name="scripted",
         max_steps=5,
         agent_spec_id="reader",
@@ -171,6 +172,7 @@ async def test_agent_tool_allowance_blocks_unexpected_tool_call(tmp_path) -> Non
             run,
             model,
             create_default_registry(lambda _cwd, _argv: True),
+            request="Read the workspace",
             store=store,
             agent_spec=spec,
         )
@@ -186,7 +188,6 @@ async def test_run_rejects_mismatched_agent_spec(tmp_path) -> None:
     store.create_session(session)
     run = create_initial_run(
         session,
-        "Run",
         model_name="scripted",
         max_steps=5,
         agent_spec_id="missing",
@@ -198,6 +199,7 @@ async def test_run_rejects_mismatched_agent_spec(tmp_path) -> None:
             run,
             ScriptedModel([_final_turn()]),
             create_default_registry(lambda _cwd, _argv: True),
+            request="Run",
             store=store,
             agent_spec=AgentSpec("other", "scripted", "Do the work."),
         )
@@ -213,7 +215,6 @@ async def test_run_rejects_context_manager_bound_to_another_scope(tmp_path) -> N
     store.create_session(session)
     run = create_initial_run(
         session,
-        "Run",
         model_name="scripted",
         max_steps=5,
         agent_spec_id="main",
@@ -225,6 +226,7 @@ async def test_run_rejects_context_manager_bound_to_another_scope(tmp_path) -> N
             run,
             ScriptedModel([_final_turn()]),
             create_default_registry(lambda _cwd, _argv: True),
+            request="Run",
             store=store,
             context_manager=AgentContextManager(scope_id="another-scope"),
             agent_spec=AgentSpec("main", "scripted", "Do the work."),

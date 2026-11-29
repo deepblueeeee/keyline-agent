@@ -4,16 +4,18 @@ from pathlib import Path
 
 import pytest
 
-from keyline_agent.models.protocol import ModelContext, ModelTurn
+from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn
 from keyline_agent.runtime.errors import AgentLoopError
 from keyline_agent.runtime.scheduler import CooperativeScheduler, run_blocking
 from keyline_agent.runtime.state import Run, RunStatus, Session, ToolResult
 from keyline_agent.tools.registry import ToolRegistry
-from tests.history_support import run_async
+from tests.history_support import initial_prompt, run_async
 
 
 def _context(goal: str) -> ModelContext:
-    return ModelContext("instructions", goal, "/tmp", (), ())
+    return ModelContext("instructions", "/tmp", (
+        ModelMessage("user", ({"type": "text", "text": goal},), "scripted"),
+    ))
 
 
 class ControlledModel:
@@ -24,7 +26,7 @@ class ControlledModel:
         self.peak = 0
 
     async def complete(self, context, _tools) -> ModelTurn:
-        goal = context.goal
+        goal = initial_prompt(context)
         release = self.releases.setdefault(goal, asyncio.Event())
         self.active += 1
         self.peak = max(self.peak, self.active)
@@ -90,7 +92,7 @@ async def test_cancelled_model_request_releases_its_capacity() -> None:
 @run_async
 async def test_one_context_scope_has_only_one_active_run(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
-    run = Run("goal", session.session_id, "test")
+    run = Run(session.session_id, "test")
     run.transition(RunStatus.RUNNING)
     scheduler = CooperativeScheduler()
     started = asyncio.Event()
@@ -210,12 +212,12 @@ async def test_runtime_entry_claims_scope_before_mutation(
 
     session = Session(workspace=tmp_path)
     store = fresh_store(tmp_path, session)
-    run = Run("first", session.session_id, "test")
+    run = Run(session.session_id, "test")
     created_copy = replace(run)
     scheduler = CooperativeScheduler()
     first_model = ControlledModel()
     first = asyncio.create_task(start_run(
-        session, run, first_model, ToolRegistry(), store=store,
+        session, run, first_model, ToolRegistry(), request="first", store=store,
         agent_spec=TEST_AGENT_SPEC, scheduler=scheduler,
     ))
     await asyncio.wait_for(first_model.started.get(), 1)
@@ -229,7 +231,9 @@ async def test_runtime_entry_claims_scope_before_mutation(
         common = dict(store=store, agent_spec=TEST_AGENT_SPEC, scheduler=second_scheduler)
         with pytest.raises(AgentLoopError, match="already has an active run"):
             if entry == "start":
-                await start_run(session, second_run, second_model, ToolRegistry(), **common)
+                await start_run(
+                    session, second_run, second_model, ToolRegistry(), request="second", **common,
+                )
             elif entry == "resume":
                 await resume_run(session, second_run, second_model, ToolRegistry(), **common)
             else:

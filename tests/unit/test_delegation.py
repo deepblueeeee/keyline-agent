@@ -19,7 +19,7 @@ from keyline_agent.runtime.recovery import resume_run
 from keyline_agent.runtime.state import Run, RunStatus, Session
 from keyline_agent.storage.sqlite import SQLiteStateStore
 from keyline_agent.tools import create_default_registry
-from tests.history_support import run_async
+from tests.history_support import initial_prompt, run_async
 
 
 def _tool_turn(*calls: ToolCall) -> ModelTurn:
@@ -41,7 +41,7 @@ def _setup(tmp_path: Path, parent_turns: list[ModelTurn], child_turns: list[Mode
     session = Session(workspace=tmp_path)
     store = SQLiteStateStore(tmp_path / "state.db")
     store.create_session(session)
-    parent = Run("Parent goal", session.session_id, "main")
+    parent = Run(session.session_id, "main")
     main_spec = AgentSpec(
         "main", "scripted", "Manage the task.", allowed_tools={"delegate", "read_file"}
     )
@@ -106,6 +106,7 @@ async def test_delegation_runs_child_to_completion_with_private_context(tmp_path
         parent,
         parent_model,
         registry,
+        request="Parent goal",
         store=store,
         agent_spec=main_spec,
         delegation=delegation,
@@ -175,7 +176,7 @@ async def test_batch_creates_all_children_before_running_and_joins_once(
 
     delegation.model_for_spec = model_for_spec
     await start_run(
-        session, parent, parent_model, registry, store=store,
+        session, parent, parent_model, registry, request="Parent goal", store=store,
         agent_spec=main_spec, delegation=delegation,
     )
     children = store.list_runs(session.session_id)[1:]
@@ -228,7 +229,7 @@ async def test_failed_child_does_not_prevent_sibling_or_batch_join(tmp_path: Pat
     }
     delegation.model_for_spec = lambda spec: models[spec.spec_id]
     await start_run(
-        session, parent, parent_model, registry, store=store,
+        session, parent, parent_model, registry, request="Parent goal", store=store,
         agent_spec=main_spec, delegation=delegation,
     )
     children = store.list_runs(session.session_id)[1:]
@@ -249,7 +250,7 @@ async def test_invalid_batch_creates_no_children_and_returns_all_results(
     setup = _setup(tmp_path, [_tool_turn(*calls), _final("Handled invalid batch")], [])
     session, store, parent, main_spec, _, parent_model, _, registry, delegation = setup
     await start_run(
-        session, parent, parent_model, registry, store=store,
+        session, parent, parent_model, registry, request="Parent goal", store=store,
         agent_spec=main_spec, delegation=delegation,
     )
     assert parent.status is RunStatus.COMPLETED
@@ -276,12 +277,12 @@ async def test_two_children_of_same_spec_keep_independent_contexts(tmp_path: Pat
 
     delegation.model_for_spec = model_for_spec
     await start_run(
-        session, parent, parent_model, registry, store=store,
+        session, parent, parent_model, registry, request="Parent goal", store=store,
         agent_spec=main_spec, delegation=delegation,
     )
     first, second = store.list_runs(session.session_id)[1:]
     assert first.context_scope_id != second.context_scope_id
-    assert [model.contexts[0].goal for model in models] == ["Find A", "Find B"]
+    assert [initial_prompt(model.contexts[0]) for model in models] == ["Find A", "Find B"]
     results = tuple(store.read_messages(parent.context_scope_id))[2].message.content
     assert [json.loads(block["content"])["summary"] for block in results] == [
         "Result 1", "Result 2",
@@ -320,6 +321,7 @@ async def test_waiting_child_hands_off_and_resumes_parent_after_restart(tmp_path
         parent,
         parent_model,
         registry,
+        request="Parent goal",
         store=store,
         agent_spec=main_spec,
         delegation=delegation,
@@ -386,6 +388,7 @@ async def test_child_failure_is_a_structured_tool_error_for_parent(tmp_path: Pat
         parent,
         parent_model,
         registry,
+        request="Parent goal",
         store=store,
         agent_spec=main_spec,
         delegation=delegation,
@@ -417,7 +420,7 @@ async def test_child_setup_failure_is_a_structured_tool_error_for_parent(tmp_pat
 
     delegation.model_for_spec = unavailable_model
     await start_run(
-        session, parent, parent_model, registry, store=store,
+        session, parent, parent_model, registry, request="Parent goal", store=store,
         agent_spec=main_spec, delegation=delegation,
     )
     child = store.list_runs(session.session_id)[1]
@@ -445,7 +448,7 @@ async def test_delegation_rejects_a_spec_that_can_delegate(tmp_path: Path) -> No
     )
     session, store, parent, main_spec, _, parent_model, _, registry, delegation = setup
     await start_run(
-        session, parent, parent_model, registry, store=store,
+        session, parent, parent_model, registry, request="Parent goal", store=store,
         agent_spec=main_spec, delegation=delegation,
     )
     assert parent.status is RunStatus.COMPLETED
@@ -474,7 +477,7 @@ async def test_child_context_pressure_is_handed_back_to_parent(tmp_path: Path) -
         ),
     )
     await start_run(
-        session, parent, parent_model, registry, store=store,
+        session, parent, parent_model, registry, request="Parent goal", store=store,
         agent_spec=main_spec, delegation=delegation,
     )
     child = store.list_runs(session.session_id)[1]
@@ -501,7 +504,7 @@ async def test_mixed_delegation_turn_rejects_all_tools(tmp_path: Path) -> None:
     )
     session, store, parent, main_spec, _, parent_model, _, registry, delegation = setup
     await start_run(
-        session, parent, parent_model, registry, store=store,
+        session, parent, parent_model, registry, request="Parent goal", store=store,
         agent_spec=main_spec, delegation=delegation,
     )
     assert parent.status is RunStatus.COMPLETED
@@ -537,6 +540,7 @@ async def test_checkpointed_delegation_creates_child_once_after_interruption(
             parent,
             parent_model,
             registry,
+            request="Parent goal",
             store=store,
             agent_spec=main_spec,
             delegation=delegation,
@@ -587,7 +591,7 @@ async def test_interrupted_batch_resumes_precreated_children_without_duplicates(
     monkeypatch.setattr(runtime_delegation, "_run_child", interrupt)
     with pytest.raises(KeyboardInterrupt):
         await start_run(
-            session, parent, parent_model, registry, store=store,
+            session, parent, parent_model, registry, request="Parent goal", store=store,
             agent_spec=main_spec, delegation=delegation,
         )
     assert [run.status for run in store.list_runs(session.session_id)] == [
@@ -642,7 +646,7 @@ async def test_interrupted_batch_creation_restores_only_missing_child(
     monkeypatch.setattr(store, "create_run", interrupt_second_child)
     with pytest.raises(KeyboardInterrupt):
         await start_run(
-            session, parent, parent_model, registry, store=store,
+            session, parent, parent_model, registry, request="Parent goal", store=store,
             agent_spec=main_spec, delegation=delegation,
         )
     assert [run.delegation_tool_call_id for run in store.list_runs(session.session_id)] == [
@@ -691,7 +695,7 @@ async def test_joined_batch_resumes_parent_without_duplicate_results(
     monkeypatch.setattr(runtime_delegation, "_run_child", interrupt)
     with pytest.raises(KeyboardInterrupt):
         await start_run(
-            session, parent, parent_model, registry, store=store,
+            session, parent, parent_model, registry, request="Parent goal", store=store,
             agent_spec=main_spec, delegation=delegation,
         )
     monkeypatch.setattr(runtime_delegation, "_run_child", original_child)
@@ -748,7 +752,7 @@ async def test_committed_child_result_resumes_without_duplicate_after_interrupti
         parent_model, child_model, registry, delegation,
     ) = setup
     await start_run(
-        session, parent, parent_model, registry, store=store,
+        session, parent, parent_model, registry, request="Parent goal", store=store,
         agent_spec=main_spec, delegation=delegation,
     )
     child = store.list_runs(session.session_id)[1]
@@ -814,14 +818,14 @@ async def test_concurrent_children_finish_out_of_order_and_join_in_call_order(
     class ConcurrentModel:
         async def complete(self, context, _tools) -> ModelTurn:
             assert len(store.list_runs(session.session_id)) == 4
-            starts.put_nowait(context.goal)
-            await releases[context.goal].wait()
-            finishes.append(context.goal)
-            return _final(f"result {context.goal}")
+            starts.put_nowait(initial_prompt(context))
+            await releases[initial_prompt(context)].wait()
+            finishes.append(initial_prompt(context))
+            return _final(f"result {initial_prompt(context)}")
 
     delegation.model_for_spec = lambda _spec: ConcurrentModel()
     task = asyncio.create_task(start_run(
-        session, parent, model, registry, store=store, agent_spec=main_spec,
+        session, parent, model, registry, request="Parent goal", store=store, agent_spec=main_spec,
         delegation=delegation,
     ))
     try:
@@ -865,8 +869,8 @@ async def test_cancellation_preserves_completed_child_and_resumes_only_interrupt
 
     class InterruptibleModel:
         async def complete(self, context, _tools) -> ModelTurn:
-            requests.append(context.goal)
-            if context.goal == "pending":
+            requests.append(initial_prompt(context))
+            if initial_prompt(context) == "pending":
                 started.set()
                 try:
                     await asyncio.Event().wait()
@@ -876,7 +880,7 @@ async def test_cancellation_preserves_completed_child_and_resumes_only_interrupt
 
     delegation.model_for_spec = lambda _spec: InterruptibleModel()
     task = asyncio.create_task(start_run(
-        session, parent, model, registry, store=store, agent_spec=main_spec,
+        session, parent, model, registry, request="Parent goal", store=store, agent_spec=main_spec,
         delegation=delegation,
     ))
     await asyncio.wait_for(started.wait(), 1)
@@ -898,7 +902,7 @@ async def test_cancellation_preserves_completed_child_and_resumes_only_interrupt
         agent_spec=main_spec, delegation=recovered_delegation,
     )
     assert restored_parent.status is RunStatus.COMPLETED
-    assert [context.goal for context in resumed.contexts] == ["pending"]
+    assert [initial_prompt(context) for context in resumed.contexts] == ["pending"]
     results = tuple(store.read_messages(parent.context_scope_id))[2].message.content
     assert [json.loads(block["content"])["summary"] for block in results] == [
         "completed", "recovered",
@@ -925,7 +929,7 @@ async def test_storage_failure_interrupts_inflight_sibling_without_join(
     checkpoint = store.checkpoint_run
 
     def fail_checkpoint(current_session, run, messages=()):
-        if run.goal == "fail":
+        if store.initial_request(run.run_id) == "fail":
             raise StorageError("disk unavailable")
         return checkpoint(current_session, run, messages)
 
@@ -933,7 +937,7 @@ async def test_storage_failure_interrupts_inflight_sibling_without_join(
 
     class FailingBatchModel:
         async def complete(self, context, _tools) -> ModelTurn:
-            if context.goal == "blocked":
+            if initial_prompt(context) == "blocked":
                 started.set()
                 try:
                     await asyncio.Event().wait()
@@ -945,7 +949,8 @@ async def test_storage_failure_interrupts_inflight_sibling_without_join(
     delegation.model_for_spec = lambda _spec: FailingBatchModel()
     with pytest.raises(StorageError, match="disk unavailable"):
         await asyncio.wait_for(start_run(
-            session, parent, model, registry, store=store, agent_spec=main_spec,
+            session, parent, model, registry,
+            request="Parent goal", store=store, agent_spec=main_spec,
             delegation=delegation,
         ), 1)
     assert cancelled.is_set()
@@ -975,7 +980,7 @@ async def test_child_cleanup_failure_keeps_outcome_and_sibling_progress(
 
     class ClosingModel:
         async def complete(self, context, _tools) -> ModelTurn:
-            if context.goal == "first":
+            if initial_prompt(context) == "first":
                 if outcome == "failed":
                     raise ModelProviderError("Model failed")
                 if outcome == "waiting":
@@ -990,7 +995,7 @@ async def test_child_cleanup_failure_keeps_outcome_and_sibling_progress(
 
     delegation.model_for_spec = lambda _spec: ClosingModel()
     await start_run(
-        session, parent, model, registry, store=store, agent_spec=main_spec,
+        session, parent, model, registry, request="Parent goal", store=store, agent_spec=main_spec,
         delegation=delegation,
     )
     children = [run for run in store.list_runs(session.session_id) if run.parent_run_id]
@@ -1027,7 +1032,7 @@ async def test_continue_delegation_cannot_reenter_a_running_parent(tmp_path: Pat
 
     delegation.model_for_spec = lambda _spec: WaitingModel()
     task = asyncio.create_task(start_run(
-        session, parent, model, registry, store=store, agent_spec=main_spec,
+        session, parent, model, registry, request="Parent goal", store=store, agent_spec=main_spec,
         delegation=delegation,
     ))
     await asyncio.wait_for(started.wait(), 1)

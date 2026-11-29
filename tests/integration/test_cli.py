@@ -25,7 +25,7 @@ from keyline_agent.runtime.state import (
 )
 from keyline_agent.storage.sqlite import SQLiteStateStore
 from keyline_agent.tools import create_default_registry
-from tests.history_support import history
+from tests.history_support import history, initial_prompt
 
 
 class _TTY:
@@ -612,7 +612,7 @@ def test_batch_wait_does_not_block_sibling_and_joins_after_resume(
 ) -> None:
     class BatchModel:
         async def complete(self, context: ModelContext, _tools: tuple[Any, ...]) -> ModelTurn:
-            if context.goal == "Explore":
+            if initial_prompt(context) == "Explore":
                 if any(
                     "User response:" in str(block.get("text", ""))
                     for message in context.messages for block in message.content
@@ -624,7 +624,7 @@ def test_batch_wait_does_not_block_sibling_and_joins_after_resume(
                 calls = (
                     ToolCall("ask", "wait_for_text", {"prompt": "Which file?"}),
                 )
-            elif context.goal == "Review":
+            elif initial_prompt(context) == "Review":
                 return ModelTurn(
                     content=({"type": "text", "text": "Reviewer done"},),
                     stop_reason="end_turn",
@@ -741,18 +741,23 @@ def test_interactive_session_creates_followup_run_with_full_history(
     first_model = _RecordingFinishModel("first result")
     second_model = _RecordingFinishModel("second result")
     models = iter([first_model, second_model])
-    prompts = iter(["second request", "/exit"])
+    first_request = "first request\n"
+    second_request = "  second request  "
+    prompts = iter([second_request, "/exit"])
     monkeypatch.setenv("KEYLINE_HOME", str(home))
     monkeypatch.setattr(cli, "_create_real_model", lambda _name: next(models))
     monkeypatch.setattr(cli.sys, "stdin", _TTY(True))
     monkeypatch.setattr("builtins.input", lambda _prompt: next(prompts))
 
-    exit_code = cli.main(["run", str(tmp_path), "first request", "--max-steps", "9"])
+    exit_code = cli.main(["run", str(tmp_path), first_request, "--max-steps", "9"])
 
-    session = _store(home).list_sessions()[0]
-    runs = _store(home).list_runs(session.session_id)
+    store = _store(home)
+    session = store.list_sessions()[0]
+    runs = store.list_runs(session.session_id)
     assert exit_code == 0
-    assert [run.goal for run in runs] == ["first request", "second request"]
+    assert [store.initial_request(run.run_id) for run in runs] == [
+        first_request, second_request,
+    ]
     assert runs[1].context_scope_id == runs[0].context_scope_id
     assert runs[0].max_steps == 9 and runs[1].max_steps == 0
     assert runs[1].model_turns == 1
@@ -762,9 +767,9 @@ def test_interactive_session_creates_followup_run_with_full_history(
         runs[0].run_id,
         runs[1].run_id,
     ]
-    assert messages[0].content[0]["text"] == "first request"
+    assert messages[0].content[0]["text"] == first_request
     assert messages[1].content[0]["text"] == "first result"
-    assert messages[2].content[0]["text"] == "second request"
+    assert messages[2].content[0]["text"] == second_request
     assert "Earlier tasks" not in second_model.contexts[0].system_prompt
 
 
@@ -982,13 +987,13 @@ def test_child_answer_resumes_while_sibling_keeps_working(
 
     class Model:
         async def complete(self, context, _tools) -> ModelTurn:
-            if context.goal == "Explore":
+            if initial_prompt(context) == "Explore":
                 if any("User response:" in str(b.get("text", ""))
                        for m in context.messages for b in m.content):
                     resumed.set()
                     return _finish("Explorer finished")
                 return cli._tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which file?"}))
-            if context.goal == "Review":
+            if initial_prompt(context) == "Review":
                 if any(b.get("type") == "tool_result"
                        for m in context.messages for b in m.content):
                     sibling_worked.set()
@@ -1059,7 +1064,7 @@ def test_child_approval_wait_allows_sibling_tools(
         async def complete(self, context, _tools) -> ModelTurn:
             tool_results = [b for m in context.messages for b in m.content
                             if b.get("type") == "tool_result"]
-            if context.goal == "Explore":
+            if initial_prompt(context) == "Explore":
                 if tool_results:
                     assert bool(tool_results[-1].get("is_error")) == (decision == "n")
                     return _finish("Explorer finished")
@@ -1067,7 +1072,7 @@ def test_child_approval_wait_allows_sibling_tools(
                     sys.executable, "-c",
                     "from pathlib import Path; Path('approved-command').write_text('ok')",
                 ]}))
-            if context.goal == "Review":
+            if initial_prompt(context) == "Review":
                 if tool_results:
                     assert not marker.exists(), "Command must still be waiting for approval"
                     sibling_worked.set()
@@ -1129,12 +1134,12 @@ def test_text_and_approval_prompts_share_one_input_queue(
 
     class Model:
         async def complete(self, context, _tools) -> ModelTurn:
-            if context.goal == "Explore":
+            if initial_prompt(context) == "Explore":
                 if any("User response:" in str(b.get("text", ""))
                        for m in context.messages for b in m.content):
                     return _finish("Explorer finished")
                 return cli._tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which color?"}))
-            if context.goal == "Review":
+            if initial_prompt(context) == "Review":
                 if any(b.get("type") == "tool_result"
                        for m in context.messages for b in m.content):
                     return _finish("Reviewer finished")
@@ -1199,7 +1204,7 @@ def test_resume_secret_command_waiting_for_approval(
     store = _store(home)
     session = Session(workspace=tmp_path)
     store.create_session(session)
-    run = Run("Verify an authenticated command", session.session_id, "main")
+    run = Run(session.session_id, "main")
     spec = cli.main_agent_spec(
         "scripted", TEST_AGENT_SPEC.allowed_tools, TEST_AGENT_SPEC.default_budget
     )
@@ -1220,7 +1225,8 @@ def test_resume_secret_command_waiting_for_approval(
             session, run, ScriptedModel([cli._tool_turn(ToolCall("ask", "wait_for_secret", {
                 "prompt": "Enter the test key", "purpose": "authenticate command",
                 "environment_variable": "TEST_API_KEY",
-            }))]), registry, store=store, agent_spec=spec, secret_command_runner=runner,
+            }))]), registry, request="Verify an authenticated command",
+            store=store, agent_spec=spec, secret_command_runner=runner,
         )
         receipt = resolve_secret_dependency(
             session, run, run.open_dependencies()[0].dependency_id,

@@ -11,10 +11,10 @@ from typing import Any, ParamSpec, TypeVar
 from keyline_agent.context import SequencedMessage
 from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.context.state import Handoff
-from keyline_agent.models.protocol import ModelMessage, ModelTurn
+from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn
 from keyline_agent.runtime.agents import AgentSpec
 from keyline_agent.runtime.persistence import RunStore
-from keyline_agent.runtime.state import Run, Session
+from keyline_agent.runtime.state import Session
 from keyline_agent.storage.sqlite import SQLiteStateStore
 from keyline_agent.tools import create_default_registry, runtime_tool_definitions
 
@@ -56,13 +56,14 @@ def history(store: RunStore, session: Session) -> list[ModelMessage]:
     ]
 
 
-def register_run(
-    store: RunStore,
-    session: Session,
-    run: Run,
-    messages: tuple[ModelMessage, ...] = (),
-) -> None:
-    store.create_run(session, run, messages)
+def initial_prompt(context: ModelContext) -> str:
+    return next(
+        block["text"]
+        for message in context.messages
+        if message.role == "user" and message.run_id
+        for block in message.content
+        if block["type"] == "text"
+    )
 
 
 def ingest(

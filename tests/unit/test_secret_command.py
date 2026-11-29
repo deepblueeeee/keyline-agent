@@ -16,7 +16,7 @@ from keyline_agent.tools.secret_command import SecretCommandRunner
 def _available_secret(
     raw_value: str,
 ) -> tuple[Run, SecretHandle, object, SecretCommandRunner]:
-    run = Run(goal="integration test", session_id="session", agent_spec_id="test")
+    run = Run(session_id="session", agent_spec_id="test")
     dependency = Dependency(
         tool_call_id="ask-secret",
         prompt="Provide test API key",

@@ -21,7 +21,7 @@ from keyline_agent.context.manager import ActiveContextManagers
 from keyline_agent.inputs import EphemeralSecretStore
 from keyline_agent.memory.workspace import append_memory, read_memory
 from keyline_agent.models.base import ToolDefinition
-from keyline_agent.models.protocol import ModelContext, ModelTurn, ToolCall
+from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.agents import child_agent_specs, main_agent_spec
 from keyline_agent.runtime.delegation import DelegationRuntime, continue_delegation
@@ -46,7 +46,7 @@ from keyline_agent.tools.registry import ToolBinding
 from keyline_agent.tools.secret_command import SecretCommandRunner
 from keyline_agent.worktrees import manager as git_worktrees
 from keyline_agent.worktrees.manager import WorktreeError, WorktreeManager
-from tests.history_support import run_async
+from tests.history_support import initial_prompt, run_async
 
 
 def git(repo: Path, *args: str) -> str:
@@ -86,7 +86,7 @@ class Scenario:
         self.session = Session(self.repo)
         self.store = SQLiteStateStore(tmp_path / "state.db")
         self.store.create_session(self.session)
-        self.parent = Run("Coordinate", self.session.session_id, "main")
+        self.parent = Run(self.session.session_id, "main")
         self.approvals: list[Path] = []
 
         def approve(cwd: Path, _argv: tuple[str, ...]) -> bool:
@@ -123,7 +123,7 @@ class Scenario:
         if children is not None:
             self.runtime.model_for_spec = children
         await start_run(
-            self.session, self.parent, model, self.registry, store=self.store,
+            self.session, self.parent, model, self.registry, request="Coordinate", store=self.store,
             agent_spec=self.main, delegation=self.runtime, secret_command_runner=secrets,
         )
 
@@ -179,7 +179,7 @@ async def test_worktree_child_reads_original_workspace_memory_and_cannot_write(
         "Workspace memory (reference only)\nParent convention\n"
     )
     assert parent.contexts[0].messages[0] == parent.contexts[-1].messages[0]
-    assert parent.contexts[0].messages[0].content[0]["text"] == case.parent.goal
+    assert initial_prompt(parent.contexts[0]) == case.store.initial_request(case.parent.run_id)
     observed = json.loads(child.contexts[1].messages[-1].content[0]["content"])
     assert "Added after child creation" in observed["stdout"]
     for context in child.contexts[2:]:
@@ -200,20 +200,21 @@ async def test_parallel_implementers_and_read_only_worktree_review(tmp_path: Pat
             path = Path(context.workspace)
             names = {tool.name for tool in tools}
             assert "write_file" in names and "delegate" not in names
-            if context.goal not in started:
-                started.add(context.goal)
-                seen[context.goal] = path
+            request = initial_prompt(context)
+            if request not in started:
+                started.add(request)
+                seen[request] = path
                 if len(started) == 3:
                     waiting.set()
                 await asyncio.wait_for(waiting.wait(), 3)
                 return turn(
                     ToolCall("write", "write_file", {
-                        "path": "shared.txt", "content": context.goal + "\n",
+                        "path": "shared.txt", "content": request + "\n",
                     }),
                     ToolCall("test", "run_tests", {
                         "argv": [sys.executable, "-c", (
                             "from pathlib import Path; "
-                            f"assert Path('shared.txt').read_text().strip() == {context.goal!r}; "
+                            f"assert Path('shared.txt').read_text().strip() == {request!r}; "
                             "Path('new.txt').write_text('new'); Path('remove.txt').unlink()"
                         )],
                     }),
@@ -230,7 +231,7 @@ async def test_parallel_implementers_and_read_only_worktree_review(tmp_path: Pat
             if not self.read:
                 self.read = True
                 return turn(ToolCall("read", "read_file", {"path": "shared.txt"}))
-            use_main = context.goal == "default"
+            use_main = initial_prompt(context) == "default"
             expected = "base" if use_main else "impl-1"
             assert expected in context.messages[-1].content[0]["content"]
             assert Path(context.workspace) == (case.repo if use_main else seen["impl-1"])
@@ -317,9 +318,9 @@ async def test_integrate_and_reconcile_interruption(
         async def complete(self, context: ModelContext, _tools):
             if context.messages[-1].content[0]["type"] == "tool_result":
                 return done()
-            file = "shared.txt" if conflict else f"{context.goal}.txt"
+            file = "shared.txt" if conflict else f"{initial_prompt(context)}.txt"
             return turn(ToolCall("write", "write_file", {
-                "path": file, "content": context.goal + "\n",
+                "path": file, "content": initial_prompt(context) + "\n",
             }))
 
     class Main:
@@ -479,9 +480,9 @@ async def test_resume_with_one_saved_child_and_another_with_partial_edits(tmp_pa
         async def complete(self, context: ModelContext, _tools):
             if context.messages[-1].content[0]["type"] != "tool_result":
                 return turn(ToolCall("write", "write_file", {
-                    "path": "shared.txt", "content": context.goal,
+                    "path": "shared.txt", "content": initial_prompt(context),
                 }))
-            if context.goal == "first":
+            if initial_prompt(context) == "first":
                 return done()
             for _ in range(100):
                 first = case.store.load_worktree(case.children()[0].run_id)
@@ -769,23 +770,6 @@ async def test_integration_preserves_user_files_added_after_delegation(
     tree = case.store.load_worktree(child.run_id)
     assert tree is not None and (tree.path / file).read_text() == "child changes"
     assert tree.status is WorktreeStatus.SAVED
-
-
-@run_async
-async def test_schema_migrates_existing_root_run_and_transcript(tmp_path: Path) -> None:
-    case = Scenario(tmp_path)
-    await case.start(ScriptedModel([done()]))
-    with sqlite3.connect(case.store.database_path) as connection:
-        connection.execute("DROP TABLE worktrees")
-        connection.execute("ALTER TABLE runs DROP COLUMN workspace_owner_id")
-        connection.execute("PRAGMA user_version = 15")
-    store = SQLiteStateStore(case.store.database_path)
-    existing = store.load_run(case.parent.run_id)
-    assert existing.workspace_binding.worktree_owner_id is None
-    assert existing.workspace(store.load_session(existing.session_id)) == case.repo
-    assert existing.status is RunStatus.COMPLETED
-    assert store.message_count(existing.context_scope_id) == 2
-    assert store.load_worktree(existing.run_id) is None
 
 
 @run_async
@@ -1207,12 +1191,14 @@ async def test_cleanup_waits_for_bound_reviewer_then_runs_automatically(
 
     parent = case.store.load_run(case.parent.run_id)
     late = create_child_run(
-        case.session, case.store.list_runs(case.session.session_id), parent, "late reviewer",
+        case.session, case.store.list_runs(case.session.session_id), parent,
         agent_spec_id="reviewer", model_name="scripted", max_steps=5, tool_call_id="late",
     )
     late.workspace_binding = WorkspaceBinding(owner.run_id)
     with pytest.raises(WorktreeUnavailableError, match="closed to new bindings"):
-        case.store.create_run(case.session, late)
+        case.store.create_run(case.session, late, (
+            ModelMessage("user", ({"type": "text", "text": "Late review"},), late.run_id),
+        ))
 
     if paused:
         blocked = await case.restart_batch(ScriptedModel([]), lambda _: pytest.fail("Paused child"))

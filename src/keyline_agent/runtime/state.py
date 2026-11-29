@@ -23,6 +23,32 @@ class RunStatus(StrEnum):
     CANCELLED = "cancelled"
 
 
+class PlanStatus(StrEnum):
+    PENDING = "pending"
+    IN_PROGRESS = "in_progress"
+    COMPLETED = "completed"
+
+
+@dataclass(frozen=True, slots=True)
+class PlanStep:
+    text: str
+    status: PlanStatus
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.text, str) or not self.text.strip():
+            raise ValueError("Plan steps need non-empty text")
+        object.__setattr__(self, "text", self.text.strip())
+        object.__setattr__(self, "status", PlanStatus(self.status))
+
+
+def parse_plan(value: object) -> list[PlanStep]:
+    if not isinstance(value, list):
+        raise ValueError("Plan must be an array")
+    if any(not isinstance(step, dict) or step.keys() != {"text", "status"} for step in value):
+        raise ValueError("Plan steps need text and status")
+    return [PlanStep(**step) for step in value]
+
+
 class ToolRunStatus(StrEnum):
     PENDING = "pending"
     RUNNING = "running"
@@ -252,7 +278,6 @@ class ContextScope:
 
     def new_run(
         self,
-        goal: str,
         *,
         sequence: int,
         model_name: str,
@@ -261,7 +286,6 @@ class ContextScope:
     ) -> Run:
         """Build the next run in this stream without copying its history."""
         return Run(
-            goal=goal,
             session_id=self.session_id,
             sequence=sequence,
             previous_run_id=self.tail_run_id,
@@ -282,7 +306,6 @@ class ContextScope:
 
 @dataclass(slots=True)
 class Run:
-    goal: str
     session_id: str
     agent_spec_id: str
     run_id: str = field(default_factory=lambda: str(uuid4()))
@@ -292,7 +315,7 @@ class Run:
     delegation_tool_call_id: str | None = None
     context_scope_id: str = ""
     status: RunStatus = RunStatus.CREATED
-    plan: list[str] = field(default_factory=list)
+    plan: list[PlanStep] = field(default_factory=list)
     tool_runs: list[ToolRun] = field(default_factory=list)
     dependencies: list[Dependency] = field(default_factory=list)
     secret_handles: list[SecretHandle] = field(default_factory=list)

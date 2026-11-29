@@ -7,6 +7,7 @@ from typing import Literal
 
 from keyline_agent.context.budget import ContextTokenMeasurement
 from keyline_agent.models.protocol import ModelMessage
+from keyline_agent.runtime.state import PlanStep
 
 
 @dataclass(frozen=True, slots=True)
@@ -88,6 +89,8 @@ class ContextCompaction:
     retained_from: int
     handoff_at: int
     truncation: TextRetention | None = None
+    plan_snapshot: tuple[PlanStep, ...] = ()
+    plan_run_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.working_memory, str) or not self.working_memory.strip():
@@ -102,6 +105,11 @@ class ContextCompaction:
             self.truncation is not None and not isinstance(self.truncation, TextRetention)
         ):
             raise ValueError("Invalid compaction data")
+        if self.plan_snapshot:
+            if not isinstance(self.plan_run_id, str) or not self.plan_run_id.strip():
+                raise ValueError("A compaction plan must identify its run")
+        elif self.plan_run_id is not None:
+            raise ValueError("An empty compaction plan has no owning run")
 
 
 @dataclass(frozen=True, slots=True)

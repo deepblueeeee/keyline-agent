@@ -36,7 +36,7 @@ def test_default_context_budget_reserves_the_full_model_output_limit() -> None:
 
 def _session_run(tmp_path: Path) -> tuple[Session, Run]:
     session = Session(workspace=tmp_path)
-    run = Run(goal="Keep working", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     return session, run
 
 
@@ -177,6 +177,7 @@ async def test_loop_does_not_call_model_above_hard_context_limit(tmp_path: Path)
             run,
             model,
             ToolRegistry(),
+            request="Keep working",
             context_manager=manager,
             store=store,
             agent_spec=TEST_AGENT_SPEC,
@@ -228,6 +229,7 @@ async def test_loop_externalizes_large_result_but_persists_complete_result(
         run,
         model,
         registry,
+        request="Keep working",
         store=store,
         context_manager=manager,
         agent_spec=replace(

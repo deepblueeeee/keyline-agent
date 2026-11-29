@@ -49,6 +49,10 @@ class RunStore(Protocol):
         """Return whether a run has any durable protocol messages."""
         ...
 
+    def initial_request(self, run_id: str) -> str | None:
+        """Read the first original user message of one run."""
+        ...
+
     def load_context_checkpoint(self, scope_id: str) -> ContextCheckpoint | None:
         """Load the latest model-view recipe without reading raw messages."""
         ...
@@ -63,7 +67,7 @@ class RunStore(Protocol):
         self,
         session: Session,
         run: Run,
-        messages: tuple[ModelMessage, ...] = (),
+        messages: tuple[ModelMessage, ...],
         *,
         worktree: Worktree | None = None,
         initial_checkpoint: ContextCheckpoint | None = None,

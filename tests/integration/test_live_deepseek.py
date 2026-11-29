@@ -33,7 +33,6 @@ async def test_deepseek_completes_isolated_fixture(tmp_path: Path) -> None:
     del api_key
     session = Session(workspace=workspace)
     run = Run(
-        goal="Implement calculator.add and run the existing tests.",
         session_id=session.session_id,
         agent_spec_id="main",
         model_name=config.model,
@@ -54,6 +53,7 @@ async def test_deepseek_completes_isolated_fixture(tmp_path: Path) -> None:
         run,
         model,
         registry,
+        request="Implement calculator.add and run the existing tests.",
         store=fresh_store(tmp_path, session),
         agent_spec=agent_spec,
     )

@@ -38,7 +38,7 @@ def test_restore_streams_the_transcript_and_appended_suffix(
     tmp_path: Path,
 ) -> None:
     session = Session(workspace=tmp_path)
-    run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     store = fresh_store(tmp_path, session)
     store.create_run(session, run, _messages(run, 6))
     checkpoint = ContextCheckpoint(source_message_count=6)
@@ -66,10 +66,11 @@ def test_restore_streams_the_transcript_and_appended_suffix(
 
 def test_restore_rebuilds_externalized_result_and_reuses_its_path(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
-    run = Run(goal="inspect", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     store = fresh_store(tmp_path, session)
     original = "line\n" * 1_000
     messages = (
+        ModelMessage("user", ({"type": "text", "text": "Run the tool"},), run.run_id),
         ModelMessage(
             "assistant",
             ({"type": "tool_use", "id": "large", "name": "test", "input": {}},),
@@ -103,14 +104,14 @@ def test_restore_rebuilds_externalized_result_and_reuses_its_path(tmp_path: Path
     )
 
     assert restored.build(session, run) == before
-    marker = before.messages[1].content[0]["content"]
+    marker = before.messages[2].content[0]["content"]
     reference = marker.split("path=", 1)[1].split("]", 1)[0]
     assert reference.startswith("@keyline/artifacts/")
     stream = open_text_artifact(reference)
     assert stream is not None
     with stream:
         assert stream.read() == original
-    assert history(store, session)[1].content[0]["content"] == original
+    assert history(store, session)[2].content[0]["content"] == original
 
 
 @pytest.mark.parametrize(
@@ -136,7 +137,7 @@ def test_restore_rejects_incompatible_or_invalid_metadata(
     tmp_path: Path, checkpoint: ContextCheckpoint
 ) -> None:
     session = Session(workspace=tmp_path)
-    run = Run(goal="inspect", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     store = fresh_store(tmp_path, session)
     store.create_run(session, run, _messages(run, 3))
     manager = AgentContextManager(estimator=Characters())
@@ -153,7 +154,7 @@ def test_restore_rejects_incompatible_or_invalid_metadata(
 @pytest.mark.parametrize("pending_tool", [True, False], ids=["pending-call", "orphan-result"])
 def test_restore_checks_tool_round_after_saved_handoff(tmp_path: Path, pending_tool: bool) -> None:
     session = Session(workspace=tmp_path)
-    run = Run(goal="inspect", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     store = fresh_store(tmp_path, session)
     call = ModelMessage(
         "assistant", ({"type": "tool_use", "id": "read", "name": "read", "input": {}},),

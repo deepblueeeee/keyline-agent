@@ -284,10 +284,11 @@ def test_sample_generates_one_compaction_request(
     record = asyncio.run(compaction.generate(sample, model, path, model_name="scripted"))
     event = record["compaction"]
     assert compaction.read_records(path) == [record]
-    assert len(model.contexts) == 1 and model.contexts[0].goal
+    assert len(model.contexts) == 1
     assert event["format"] == COMPACTION_FORMAT
     assert event["outcome"] in {"accepted", "rejected"}
     source = event["input"]
+    assert source["runtime_state"]["plan"] == []
     assert source["transcript_offsets"]["retained_messages_start"] == {
         "retry-triage": 8, "cli-configuration": 5, "migration-checkpoint": 5,
         "cache-investigation": 5, "noisy-build": 4, "review-handoff-history": 6,

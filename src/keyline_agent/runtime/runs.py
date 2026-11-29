@@ -36,7 +36,6 @@ def create_child_run(
     session: Session,
     runs: Sequence[Run],
     parent: Run,
-    goal: str,
     *,
     agent_spec_id: str,
     model_name: str,
@@ -44,7 +43,6 @@ def create_child_run(
     tool_call_id: str,
 ) -> Run:
     """Create one isolated child for a checkpointed delegation tool call."""
-    _validate_goal(goal)
     _validate_session_runs(session, runs)
     if parent.session_id != session.session_id or parent.run_id not in {run.run_id for run in runs}:
         raise AgentLoopError("Delegating parent must belong to this session")
@@ -58,7 +56,6 @@ def create_child_run(
     ):
         raise AgentLoopError("Delegation tool call already has a child run")
     return Run(
-        goal=goal.strip(),
         session_id=session.session_id,
         sequence=max(run.sequence for run in runs) + 1,
         parent_run_id=parent.run_id,
@@ -71,16 +68,13 @@ def create_child_run(
 
 def create_initial_run(
     session: Session,
-    goal: str,
     *,
     model_name: str,
     max_steps: int,
     agent_spec_id: str,
 ) -> Run:
     """Create the first run in a session without persisting it."""
-    _validate_goal(goal)
     return session.context_scope.new_run(
-        goal.strip(),
         sequence=1,
         model_name=model_name,
         max_steps=max_steps,
@@ -91,12 +85,10 @@ def create_initial_run(
 def create_followup_run(
     session: Session,
     runs: Sequence[Run],
-    goal: str,
     *,
     max_steps: int = 0,
 ) -> Run:
     """Create a root run after every existing run has terminated."""
-    _validate_goal(goal)
     latest = _latest_run(session, runs)
     active = next((run for run in runs if run.status not in TERMINAL_RUN_STATUSES), None)
     if active is not None:
@@ -111,7 +103,6 @@ def create_followup_run(
     if session.context_scope.tail_run_id != previous_root.run_id:
         raise AgentLoopError("Session context scope tail does not match the latest root run")
     return session.context_scope.new_run(
-        goal.strip(),
         sequence=latest.sequence + 1,
         agent_spec_id=previous_root.agent_spec_id,
         model_name=previous_root.model_name,
@@ -137,8 +128,3 @@ def _validate_session_runs(session: Session, runs: Sequence[Run]) -> None:
     sequences = [run.sequence for run in runs]
     if len(sequences) != len(set(sequences)):
         raise AgentLoopError(f"Session {session.session_id} contains duplicate run sequences")
-
-
-def _validate_goal(goal: str) -> None:
-    if not goal.strip():
-        raise AgentLoopError("Run goal must not be empty")

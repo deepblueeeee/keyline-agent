@@ -37,9 +37,7 @@ def same_tool_round(previous: ModelMessage, current: ModelMessage) -> bool:
 @dataclass(slots=True, frozen=True)
 class ModelContext:
     system_prompt: str
-    goal: str
     workspace: str
-    plan: tuple[str, ...]
     messages: tuple[ModelMessage, ...]
 
 

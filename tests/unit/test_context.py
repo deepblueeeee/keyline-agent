@@ -11,14 +11,21 @@ from keyline_agent.context import (
 from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.models.scripted import ScriptedModel
-from keyline_agent.runtime.state import Dependency, DependencyKind, Run, Session
+from keyline_agent.runtime.state import (
+    Dependency,
+    DependencyKind,
+    PlanStatus,
+    PlanStep,
+    Run,
+    Session,
+)
 from keyline_agent.tools import TEXT_WAIT_TOOL
 from tests.history_support import ingest, run_async
 
 
 def _session_run(tmp_path: Path) -> tuple[Session, Run]:
     session = Session(workspace=tmp_path)
-    run = Run(goal="Make a focused change", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     return session, run
 
 
@@ -43,31 +50,30 @@ def test_build_preserves_state_and_includes_complete_context(tmp_path: Path) -> 
 
     context = manager.build(session, run)
 
-    assert context.goal == run.goal
     assert context.workspace == str(tmp_path)
-    assert context.plan == ()
     assert context.messages == tuple(original_messages)
     assert context.system_prompt.startswith("Harness protocol\n")
     assert "\n\nAgent instructions\n(none)\n\nRuntime state\n" in context.system_prompt
     state = json.loads(context.system_prompt.split("\n\nRuntime state\n", 1)[1])
-    assert state["goal"] == run.goal
+    assert state["run_id"] == run.run_id
     assert state["workspace"] == str(tmp_path)
-    assert state["plan"] == []
+    assert "plan" not in state
     assert "wait_for_text" not in context.system_prompt
     assert "read_file" not in context.system_prompt
     assert messages == original_messages
     assert run.plan == original_plan
 
 
-def test_build_renders_current_plan(tmp_path: Path) -> None:
+def test_plan_does_not_change_the_built_context(tmp_path: Path) -> None:
     session, run = _session_run(tmp_path)
-    run.plan.extend(["Inspect the implementation", "Run focused tests"])
+    manager = AgentContextManager()
+    context = manager.build(session, run)
+    run.plan.extend([
+        PlanStep("Inspect the implementation", PlanStatus.IN_PROGRESS),
+        PlanStep("Run focused tests", PlanStatus.PENDING),
+    ])
 
-    context = AgentContextManager().build(session, run)
-
-    assert context.plan == ("Inspect the implementation", "Run focused tests")
-    state = json.loads(context.system_prompt.split("\n\nRuntime state\n", 1)[1])
-    assert state["plan"] == ["Inspect the implementation", "Run focused tests"]
+    assert manager.build(session, run) == context
 
 
 @run_async
@@ -147,7 +153,6 @@ def test_build_snapshots_runtime_state_and_leaves_message_source_intact(tmp_path
         prompt="Which version must remain supported?",
     )
     run.add_dependency(dependency)
-    run.plan.append("Check compatibility")
     messages = [
         ModelMessage("user", ({"type": "text", "text": "request"},), "prior"),
         ModelMessage("assistant", ({"type": "text", "text": "response"},), "prior"),
@@ -155,11 +160,9 @@ def test_build_snapshots_runtime_state_and_leaves_message_source_intact(tmp_path
     manager = AgentContextManager()
     ingest(manager, session, messages)
     context = manager.build(session, run)
-    run.plan.clear()
     dependency.prompt = "changed after build"
 
     state = json.loads(context.system_prompt.split("\n\nRuntime state\n", 1)[1])
-    assert state["plan"] == ["Check compatibility"]
     assert state["dependencies"] == [{
         "dependency_id": dependency.dependency_id,
         "tool_call_id": "ask",
@@ -172,7 +175,6 @@ def test_build_snapshots_runtime_state_and_leaves_message_source_intact(tmp_path
     messages[0].content[0]["text"] = "transcript mutation"
     updated = manager.build(session, run)
     assert updated.messages[0].content[0]["text"] == "request"
-    assert updated.plan == ()
     assert "changed after build" in updated.system_prompt
 
 

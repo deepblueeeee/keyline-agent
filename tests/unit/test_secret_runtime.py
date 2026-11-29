@@ -56,7 +56,6 @@ async def test_secret_dependency_and_command_complete_without_model_leak(
     )
     session = Session(workspace=tmp_path)
     run = Run(
-        goal="run authenticated integration test",
         session_id=session.session_id,
         agent_spec_id="test",
     )
@@ -77,6 +76,7 @@ async def test_secret_dependency_and_command_complete_without_model_leak(
         run,
         first_model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="run authenticated integration test",
         store=state_store,
         secret_command_runner=runner,
         agent_spec=TEST_AGENT_SPEC,
@@ -150,7 +150,7 @@ async def test_secret_dependency_and_command_complete_without_model_leak(
 async def test_secret_wait_mixed_with_other_tool_has_no_side_effect(tmp_path: Path) -> None:
     state_store = SQLiteStateStore(tmp_path / "state.db")
     session = Session(workspace=tmp_path)
-    run = Run(goal="safe request", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     state_store.create_session(session)
     model = ScriptedModel(
         [
@@ -179,6 +179,7 @@ async def test_secret_wait_mixed_with_other_tool_has_no_side_effect(tmp_path: Pa
         run,
         model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="safe request",
         store=state_store,
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -206,7 +207,7 @@ async def test_secret_command_without_capability_fails_without_shell_fallback(
         ]
     )
     session = Session(workspace=tmp_path)
-    run = Run(goal="no fallback", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     state_store = fresh_store(tmp_path, session)
 
     await start_run(
@@ -214,6 +215,7 @@ async def test_secret_command_without_capability_fails_without_shell_fallback(
         run,
         model,
         create_default_registry(lambda _cwd, _argv: True),
+        request="no fallback",
         store=state_store,
         agent_spec=TEST_AGENT_SPEC,
     )

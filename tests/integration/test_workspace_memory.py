@@ -68,14 +68,17 @@ async def test_workspace_snapshot_survives_live_edits_resume_and_followup(tmp_pa
         allowed_tools={"read_memory", "append_memory", "edit_memory", "wait_for_text"},
     )
     append_memory(tmp_path, "From another session")
-    run = Run("Use the project conventions", session.session_id, "test")
+    run = Run(session.session_id, "test")
     first = ScriptedModel([
         tool("read_memory"),
         tool("append_memory", content="A new shared rule"),
         tool("edit_memory", old_text="Original convention", new_text="Updated convention"),
         tool("wait_for_text", prompt="Continue?"),
     ])
-    await start_run(session, run, first, registry, store=store, agent_spec=agent)
+    await start_run(
+        session, run, first, registry,
+        request="Use the project conventions", store=store, agent_spec=agent,
+    )
     assert run.status is RunStatus.WAITING
     assert [
         (item.tool_name, item.replay_policy) for item in store.load_run(run.run_id).tool_runs
@@ -96,9 +99,12 @@ async def test_workspace_snapshot_survives_live_edits_resume_and_followup(tmp_pa
 
     other_session = Session(workspace=tmp_path)
     await create_session(store, other_session)
-    other_run = Run("Other task", other_session.session_id, "test")
+    other_run = Run(other_session.session_id, "test")
     other = ScriptedModel([DONE])
-    await start_run(other_session, other_run, other, registry, store=store, agent_spec=agent)
+    await start_run(
+        other_session, other_run, other, registry,
+        request="Other task", store=store, agent_spec=agent,
+    )
     assert other.contexts[0].messages[0].content[0]["text"].endswith(latest)
     append_memory(tmp_path, "Added after both scopes were created")
 
@@ -115,11 +121,12 @@ async def test_workspace_snapshot_survives_live_edits_resume_and_followup(tmp_pa
     )
     assert resumed.contexts[0].messages[0] == pinned
     followup = create_followup_run(
-        resumed_session, reopened.list_runs(session.session_id), "Follow up",
+        resumed_session, reopened.list_runs(session.session_id),
     )
     next_model = ScriptedModel([DONE])
     await start_run(
-        resumed_session, followup, next_model, registry, store=reopened, agent_spec=agent,
+        resumed_session, followup, next_model, registry,
+        request="Follow up", store=reopened, agent_spec=agent,
     )
     assert next_model.contexts[0].messages[0] == pinned
     assert next_model.contexts[0].messages[:len(resumed.contexts[0].messages)] == (
@@ -158,7 +165,7 @@ async def test_compaction_atomically_refreshes_snapshot_and_counts_its_tokens(
     latest = read_memory(tmp_path)
     if outcome == "read_failed":
         memory_file.chmod(0o644)
-    run = Run(LONG_GOAL, session.session_id, "test")
+    run = Run(session.session_id, "test")
     agent = replace(
         TEST_AGENT_SPEC, default_budget=COMPACTION_POLICY, allowed_tools={"read_memory"},
     )
@@ -168,7 +175,8 @@ async def test_compaction_atomically_refreshes_snapshot_and_counts_its_tokens(
     registry = create_default_registry(lambda *_: True, memory_workspace=session.workspace)
     progress: list[str] = []
     operation = start_run(
-        session, run, model, registry, store=store, agent_spec=agent, emit=progress.append,
+        session, run, model, registry,
+        request=LONG_GOAL, store=store, agent_spec=agent, emit=progress.append,
     )
 
     if outcome == "checkpoint_write_failed":
@@ -281,9 +289,10 @@ async def test_waiting_on_memory_lock_allows_other_run_to_write(
             goal = "Read the latest memory"
             agent = replace(TEST_AGENT_SPEC, allowed_tools={"read_memory"})
             model = ScriptedModel([tool("read_memory"), DONE])
-        run = Run(goal, session.session_id, agent.spec_id)
+        run = Run(session.session_id, agent.spec_id)
         operation = start_run(
-            session, run, model, registry, store=store, agent_spec=agent, scheduler=scheduler,
+            session, run, model, registry,
+            request=goal, store=store, agent_spec=agent, scheduler=scheduler,
         )
 
     (lock,) = workspace_memory_root().glob("*/.lock")
@@ -316,11 +325,12 @@ with open(sys.argv[1], "rb") as lock:
             other = Session(tmp_path / "other")
             other.workspace.mkdir()
             store.create_session(other)
-            unrelated = Run("Independent", other.session_id, "test")
+            unrelated = Run(other.session_id, "test")
             await start_run(
                 other, unrelated,
                 ScriptedModel([tool("write_file", path="done.txt", content="written"), DONE]),
                 create_default_registry(lambda *_: True),
+                request="Independent",
                 store=store, agent_spec=TEST_AGENT_SPEC, scheduler=scheduler,
             )
             assert store.load_run(unrelated.run_id).status is RunStatus.COMPLETED
@@ -338,7 +348,7 @@ async def test_recovery_does_not_repeat_a_memory_write_with_unknown_outcome(tmp_
     await create_session(store, session)
     registry = create_default_registry(lambda *_: True, memory_workspace=session.workspace)
     agent = replace(TEST_AGENT_SPEC, allowed_tools={"append_memory"})
-    run = Run("Remember one entry", session.session_id, "test")
+    run = Run(session.session_id, "test")
     with sqlite3.connect(store.database_path) as connection:
         connection.execute("""
             CREATE TRIGGER reject_append_result AFTER INSERT ON tool_runs
@@ -349,7 +359,7 @@ async def test_recovery_does_not_repeat_a_memory_write_with_unknown_outcome(tmp_
     with pytest.raises(StorageError):
         await start_run(
             session, run, ScriptedModel([tool("append_memory", content="One entry")]),
-            registry, store=store, agent_spec=agent,
+            registry, request="Remember one entry", store=store, agent_spec=agent,
         )
     assert read_memory(tmp_path) == "One entry\n"
 

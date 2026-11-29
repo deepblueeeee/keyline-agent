@@ -38,7 +38,7 @@ def text_message(text: str, role: str = "user") -> ModelMessage:
 
 def test_measured_history_new_inputs_and_next_response_correction() -> None:
     estimator = Utf8TokenEstimator()
-    context = ModelContext("system", "goal", "/tmp", (), (text_message("old"),))
+    context = ModelContext("system", "/tmp", (text_message("old"),))
     turn = ModelTurn(({"type": "text", "text": "reply"},), usage=ModelUsage(100, 20, 30, 40))
     measurement = measure_model_turn(context, (), turn, estimator)
     after = replace(context, messages=(*context.messages, text_message("reply", "assistant")))
@@ -74,7 +74,7 @@ def test_measured_history_new_inputs_and_next_response_correction() -> None:
 
 def test_changed_header_is_estimated_without_recounting_measured_history() -> None:
     estimator = Utf8TokenEstimator()
-    context = ModelContext("system", "goal", "/tmp", (), (text_message("old"),))
+    context = ModelContext("system", "/tmp", (text_message("old"),))
     turn = ModelTurn(({"type": "text", "text": "reply"},), usage=ModelUsage(100, 20))
     measurement = measure_model_turn(context, (), turn, estimator)
     after = replace(context, messages=(*context.messages, text_message("reply", "assistant")))
@@ -87,7 +87,7 @@ def test_changed_header_is_estimated_without_recounting_measured_history() -> No
 
 def test_replaced_or_compressed_history_uses_estimate_until_recalibrated() -> None:
     estimator = Utf8TokenEstimator()
-    context = ModelContext("system", "goal", "/tmp", (), (text_message("large history"),))
+    context = ModelContext("system", "/tmp", (text_message("large history"),))
     turn = ModelTurn(({"type": "text", "text": "reply"},), usage=ModelUsage(9000, 200))
     measurement = measure_model_turn(context, (), turn, estimator)
     for messages in (
@@ -106,7 +106,7 @@ def test_replaced_or_compressed_history_uses_estimate_until_recalibrated() -> No
 
 def test_missing_usage_uses_local_estimator() -> None:
     estimator = Utf8TokenEstimator()
-    context = ModelContext("system", "goal", "/tmp", (), (text_message("input"),))
+    context = ModelContext("system", "/tmp", (text_message("input"),))
     turn = ModelTurn(({"type": "text", "text": "reply"},))
     assert measure_model_turn(context, (), turn, estimator) is None
     assert measure_model_context(context, (), estimator, None) == (
@@ -117,7 +117,7 @@ def test_missing_usage_uses_local_estimator() -> None:
 @run_async
 async def test_usage_survives_wait_checkpoint_and_process_recovery(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
-    run = Run(goal="ask", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     store = fresh_store(tmp_path, session)
     wait_turn = ModelTurn(
         (
@@ -135,7 +135,7 @@ async def test_usage_survives_wait_checkpoint_and_process_recovery(tmp_path: Pat
     model = ScriptedModel((wait_turn,))
     manager = AgentContextManager()
     await start_run(
-        session, run, model, ToolRegistry(), store=store,
+        session, run, model, ToolRegistry(), request="ask", store=store,
         context_manager=manager, agent_spec=TEST_AGENT_SPEC,
     )
     assert run.status is RunStatus.WAITING
@@ -191,7 +191,7 @@ async def test_usage_survives_wait_checkpoint_and_process_recovery(tmp_path: Pat
 @run_async
 async def test_low_actual_usage_avoids_unnecessary_reduction(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
-    run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     policy = ContextBudgetPolicy(context_window_tokens=1000, reserved_output_tokens=0)
     manager = AgentContextManager(policy)
     ingest(manager, session, (text_message("x" * 10000),))
@@ -210,7 +210,7 @@ async def test_low_actual_usage_avoids_unnecessary_reduction(tmp_path: Path) -> 
 @run_async
 async def test_high_actual_usage_triggers_compaction_even_with_low_estimate(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
-    run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     policy = ContextBudgetPolicy(
         context_window_tokens=10000, reserved_output_tokens=0,
         protected_recent_tokens=100,
@@ -244,7 +244,7 @@ async def test_high_actual_usage_triggers_compaction_even_with_low_estimate(tmp_
 @run_async
 async def test_actual_usage_enforces_hard_limit_for_protected_context(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
-    run = Run(goal="continue", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     manager = AgentContextManager(
         ContextBudgetPolicy(
             context_window_tokens=10000,
@@ -263,7 +263,7 @@ async def test_actual_usage_enforces_hard_limit_for_protected_context(tmp_path: 
 @run_async
 async def test_prepare_measures_the_instructions_passed_for_this_request(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
-    run = Run(goal="review", session_id=session.session_id, agent_spec_id="reviewer")
+    run = Run(session_id=session.session_id, agent_spec_id="reviewer")
     manager = AgentContextManager()
     short_instructions = "Review the change."
     long_instructions = "Check every detail. " * 300

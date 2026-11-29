@@ -30,7 +30,7 @@ async def judge_json(
 ) -> tuple[dict[str, Any] | None, dict[str, int] | None, str | None]:
     message = ModelMessage("user", ({"type": "text", "text": json.dumps(payload)},))
     try:
-        turn = await model.complete(ModelContext(rubric, "", "", (), (message,)), ())
+        turn = await model.complete(ModelContext(rubric, "", (message,)), ())
     except (ModelProtocolError, ModelProviderError) as exc:
         return None, None, type(exc).__name__
     usage = asdict(turn.usage) if turn.usage is not None else None

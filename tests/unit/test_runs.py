@@ -13,7 +13,6 @@ from keyline_agent.storage.sqlite import SQLiteStateStore
 def _completed_initial_run(session: Session) -> tuple[Run, tuple[ModelMessage, ...]]:
     run = create_initial_run(
         session,
-        "first goal",
         model_name="deepseek-v4-pro",
         max_steps=17,
         agent_spec_id="test",
@@ -22,7 +21,7 @@ def _completed_initial_run(session: Session) -> tuple[Run, tuple[ModelMessage, .
     messages = (
         ModelMessage(
             role="user",
-            content=({"type": "text", "text": run.goal},),
+            content=({"type": "text", "text": "first goal"},),
             run_id=run.run_id,
         ),
         ModelMessage(
@@ -41,7 +40,7 @@ def test_followup_run_inherits_model_and_context_with_a_fresh_step_limit(tmp_pat
     first, messages = _completed_initial_run(session)
     session.context_scope = session.context_scope.advance(first)
 
-    second = create_followup_run(session, [first], "second goal")
+    second = create_followup_run(session, [first])
 
     assert second.sequence == 2
     assert second.context_scope_id == first.context_scope_id
@@ -61,7 +60,6 @@ def test_active_run_blocks_followup(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     active = create_initial_run(
         session,
-        "active goal",
         model_name="deepseek-v4-flash",
         max_steps=50,
         agent_spec_id="test",
@@ -69,7 +67,7 @@ def test_active_run_blocks_followup(tmp_path: Path) -> None:
     active.transition(RunStatus.RUNNING)
 
     with pytest.raises(AgentLoopError, match="already has an active run"):
-        create_followup_run(session, [active], "must wait")
+        create_followup_run(session, [active])
 
 
 @pytest.mark.parametrize("status", [RunStatus.FAILED, RunStatus.CANCELLED])
@@ -79,7 +77,6 @@ def test_failed_or_cancelled_run_allows_followup(
     session = Session(workspace=tmp_path)
     run = create_initial_run(
         session,
-        "first attempt",
         model_name="deepseek-v4-flash",
         max_steps=50,
         agent_spec_id="test",
@@ -89,7 +86,7 @@ def test_failed_or_cancelled_run_allows_followup(
     run.transition(status)
     session.context_scope = session.context_scope.advance(run)
 
-    followup = create_followup_run(session, [run], "try another approach")
+    followup = create_followup_run(session, [run])
 
     assert followup.context_scope_id == run.context_scope_id
     assert followup.previous_run_id == run.run_id
@@ -106,15 +103,15 @@ def test_competing_followup_run_cannot_fork_session_history(tmp_path: Path) -> N
     session_a = store.load_session(session.session_id)
     session_b = store.load_session(session.session_id)
     first_snapshot = store.load_run(first.run_id)
-    candidate_a = create_followup_run(session_a, [first_snapshot], "candidate A")
-    candidate_b = create_followup_run(session_b, [first_snapshot], "candidate B")
+    candidate_a = create_followup_run(session_a, [first_snapshot])
+    candidate_b = create_followup_run(session_b, [first_snapshot])
     pending: dict[str, tuple[ModelMessage, ...]] = {}
-    for candidate in (candidate_a, candidate_b):
+    for candidate, request in ((candidate_a, "candidate A"), (candidate_b, "candidate B")):
         candidate.transition(RunStatus.RUNNING)
         pending[candidate.run_id] = (
             ModelMessage(
                 role="user",
-                content=({"type": "text", "text": candidate.goal},),
+                content=({"type": "text", "text": request},),
                 run_id=candidate.run_id,
             ),
         )
@@ -125,4 +122,4 @@ def test_competing_followup_run_cannot_fork_session_history(tmp_path: Path) -> N
         store.create_run(session_b, candidate_b, pending[candidate_b.run_id])
 
     runs = store.list_runs(session.session_id)
-    assert [run.goal for run in runs] == ["first goal", "candidate A"]
+    assert [store.initial_request(run.run_id) for run in runs] == ["first goal", "candidate A"]

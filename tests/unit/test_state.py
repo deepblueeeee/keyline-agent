@@ -12,7 +12,7 @@ from keyline_agent.runtime.state import (
 
 
 def test_run_accepts_only_declared_transitions() -> None:
-    run = Run(goal="test", session_id="test-session", agent_spec_id="test")
+    run = Run(session_id="test-session", agent_spec_id="test")
     run.transition(RunStatus.RUNNING)
     run.transition(RunStatus.COMPLETED)
 
@@ -23,7 +23,7 @@ def test_run_accepts_only_declared_transitions() -> None:
 @pytest.mark.parametrize("spec_id", ["", "   "])
 def test_run_requires_agent_spec_id(spec_id: str) -> None:
     with pytest.raises(ValueError, match="must have an agent spec ID"):
-        Run(goal="test", session_id="test-session", agent_spec_id=spec_id)
+        Run(session_id="test-session", agent_spec_id=spec_id)
 
 
 def test_tool_run_accepts_only_declared_transitions() -> None:
@@ -40,7 +40,7 @@ def test_tool_run_accepts_only_declared_transitions() -> None:
 
 
 def test_dependency_blocks_run_without_a_duplicate_waiting_status() -> None:
-    run = Run(goal="test", session_id="test-session", agent_spec_id="test")
+    run = Run(session_id="test-session", agent_spec_id="test")
     dependency = Dependency(
         tool_call_id="ask-1",
         prompt="Which color?",
@@ -59,7 +59,7 @@ def test_dependency_blocks_run_without_a_duplicate_waiting_status() -> None:
 
 
 def test_run_owns_dependency_and_tool_run_relationships() -> None:
-    run = Run(goal="test", session_id="test-session", agent_spec_id="test")
+    run = Run(session_id="test-session", agent_spec_id="test")
     dependency = Dependency(
         tool_call_id="ask-1",
         prompt="Which color?",

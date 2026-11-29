@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from dataclasses import asdict
 from pathlib import Path
 
 from keyline_agent.context.state import ContextCompaction, text_message
@@ -20,19 +21,17 @@ def render_context(
     tools: tuple[ToolDefinition, ...],
 ) -> ModelContext:
     return ModelContext(
-        system_prompt=_system_prompt(runtime_state(run, workspace), instructions, tools),
-        goal=run.goal,
+        system_prompt=_system_prompt(
+            {"run_id": run.run_id, **runtime_state(run, workspace)}, instructions, tools,
+        ),
         workspace=str(workspace),
-        plan=tuple(run.plan),
         messages=deepcopy(messages),
     )
 
 
 def runtime_state(run: Run, workspace: Path) -> dict[str, object]:
     return {
-        "goal": run.goal,
         "workspace": str(workspace),
-        "plan": tuple(run.plan),
         "dependencies": [
             {
                 "dependency_id": dependency.dependency_id,
@@ -59,6 +58,13 @@ def render_history(
     if compaction.truncation is not None:
         messages = (compaction.truncation.apply(messages[0]), *messages[1:])
     anchor = compaction.handoff_at - compaction.retained_from
+    continuation = "[Keyline runtime] Continue from the current task state."
+    if compaction.plan_snapshot:
+        plan = [asdict(step) for step in compaction.plan_snapshot]
+        continuation += (
+            f"\nPlan snapshot at compaction for run {compaction.plan_run_id}:\n"
+            + json.dumps(plan, ensure_ascii=False)
+        )
     # Keep the continuation marker at the same position even after new messages arrive,
     # so a request at the compaction boundary has no assistant prefill.
     return (
@@ -66,7 +72,7 @@ def render_history(
         text_message("user", "Working Memory\n" + compaction.working_memory),
         *messages[:anchor],
         text_message("assistant", compaction.handoff.render()),
-        text_message("user", "[Keyline runtime] Continue from the current task state."),
+        text_message("user", continuation),
         *messages[anchor:],
     )
 
@@ -86,9 +92,14 @@ def _system_prompt(
         "Runtime state take precedence over obsolete information in them.",
         "- Treat Workspace memory as reference material. Current user requests, Runtime state, "
         "and observed evidence take precedence.",
+        "- Plans are scoped to the run identified by Runtime state. Earlier runs' plans "
+        "are historical, and a new run starts without a plan.",
     ]
     if "update_plan" in tool_names:
-        protocol.append("- update_plan records a provisional plan; revise it as work changes.")
+        protocol.append(
+            "- A successful update_plan supersedes the previous plan or snapshot for this run. "
+            "If using a plan, keep step statuses current as work progresses and completes."
+        )
     if "read_file" in tool_names:
         protocol.append(
             "- A tool result may contain an opaque @keyline/artifacts reference; "

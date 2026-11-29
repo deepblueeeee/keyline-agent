@@ -35,15 +35,13 @@ def _restore(manager: AgentContextManager, store: RunStore, run: Run) -> None:
 
 def test_runtime_context_managers_reuse_only_the_same_stream(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
-    parent = Run(goal="parent", session_id=session.session_id, agent_spec_id="main")
+    parent = Run(session_id=session.session_id, agent_spec_id="main")
     child = Run(
-        goal="child",
         session_id=session.session_id,
         parent_run_id=parent.run_id,
         agent_spec_id="explorer",
     )
     followup = Run(
-        goal="followup",
         session_id=session.session_id,
         sequence=2,
         previous_run_id=parent.run_id,
@@ -70,14 +68,13 @@ def test_runtime_context_managers_reuse_only_the_same_stream(tmp_path: Path) -> 
 def test_child_run_has_empty_private_history_and_checkpoint(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     store = fresh_store(tmp_path, session)
-    parent = Run(goal="parent goal", session_id=session.session_id, agent_spec_id="planner")
+    parent = Run(session_id=session.session_id, agent_spec_id="planner")
     store.create_run(session, parent, (_message(parent, "parent private history"),))
     parent_checkpoint = store.save_context_checkpoint(
         parent.context_scope_id,
         ContextCheckpoint(source_message_count=1),
     )
     child = Run(
-        goal="child goal",
         session_id=session.session_id,
         sequence=2,
         parent_run_id=parent.run_id,
@@ -138,7 +135,7 @@ def test_child_run_has_empty_private_history_and_checkpoint(tmp_path: Path) -> N
 def test_followup_reuses_main_context_scope_without_copying(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     store = fresh_store(tmp_path, session)
-    first = Run(goal="first", session_id=session.session_id, agent_spec_id="worker")
+    first = Run(session_id=session.session_id, agent_spec_id="worker")
     first.transition(RunStatus.RUNNING)
     first.transition(RunStatus.COMPLETED)
     store.create_run(session, first, (_message(first, "first history"),))
@@ -147,7 +144,6 @@ def test_followup_reuses_main_context_scope_without_copying(tmp_path: Path) -> N
         ContextCheckpoint(source_message_count=1),
     )
     second = Run(
-        goal="second",
         session_id=session.session_id,
         sequence=2,
         previous_run_id=first.run_id,
@@ -192,10 +188,9 @@ def test_followup_reuses_main_context_scope_without_copying(tmp_path: Path) -> N
 def test_wrong_predecessor_does_not_advance_scope_or_write_messages(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     store = fresh_store(tmp_path, session)
-    first = Run(goal="first", session_id=session.session_id, agent_spec_id="test")
+    first = Run(session_id=session.session_id, agent_spec_id="test")
     store.create_run(session, first, (_message(first, "first"),))
     wrong = Run(
-        goal="wrong",
         session_id=session.session_id,
         sequence=2,
         previous_run_id="some-other-run",
@@ -215,28 +210,26 @@ def test_child_must_refer_to_parent_in_same_session(tmp_path: Path) -> None:
     second_session = Session(workspace=tmp_path)
     store = fresh_store(tmp_path, first_session)
     store.create_session(second_session)
-    parent = Run(goal="parent", session_id=first_session.session_id, agent_spec_id="test")
-    store.create_run(first_session, parent)
+    parent = Run(session_id=first_session.session_id, agent_spec_id="test")
+    store.create_run(first_session, parent, (_message(parent, "parent request"),))
     child = Run(
-        goal="child",
         session_id=second_session.session_id,
         parent_run_id=parent.run_id,
         agent_spec_id="test",
     )
     with pytest.raises(StorageError, match="Parent run must belong"):
-        store.create_run(second_session, child)
+        store.create_run(second_session, child, (_message(child, "child request"),))
     assert store.list_runs(second_session.session_id) == ()
 
 
 def test_user_followup_after_child_copies_root_not_child(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     store = fresh_store(tmp_path, session)
-    root = Run(goal="root", session_id=session.session_id, agent_spec_id="planner")
+    root = Run(session_id=session.session_id, agent_spec_id="planner")
     root.transition(RunStatus.RUNNING)
     root.transition(RunStatus.COMPLETED)
     store.create_run(session, root, (_message(root, "root history"),))
     child = Run(
-        goal="child",
         session_id=session.session_id,
         sequence=2,
         parent_run_id=root.run_id,
@@ -247,7 +240,7 @@ def test_user_followup_after_child_copies_root_not_child(tmp_path: Path) -> None
     child.transition(RunStatus.COMPLETED)
     store.create_run(session, child, (_message(child, "child private history"),))
 
-    followup = create_followup_run(session, store.list_runs(session.session_id), "next goal")
+    followup = create_followup_run(session, store.list_runs(session.session_id))
     assert followup.context_scope_id == root.context_scope_id
     assert followup.previous_run_id == root.run_id
     assert followup.agent_spec_id == "planner"
@@ -262,11 +255,10 @@ def test_user_followup_after_child_copies_root_not_child(tmp_path: Path) -> None
 def test_user_followup_waits_for_active_parent_even_if_child_terminated(tmp_path: Path) -> None:
     session = Session(workspace=tmp_path)
     store = fresh_store(tmp_path, session)
-    root = Run(goal="root", session_id=session.session_id, agent_spec_id="test")
+    root = Run(session_id=session.session_id, agent_spec_id="test")
     root.transition(RunStatus.RUNNING)
-    store.create_run(session, root)
+    store.create_run(session, root, (_message(root, "root request"),))
     child = Run(
-        goal="child",
         session_id=session.session_id,
         sequence=2,
         parent_run_id=root.run_id,
@@ -275,6 +267,6 @@ def test_user_followup_waits_for_active_parent_even_if_child_terminated(tmp_path
     )
     child.transition(RunStatus.RUNNING)
     child.transition(RunStatus.COMPLETED)
-    store.create_run(session, child)
+    store.create_run(session, child, (_message(child, "child request"),))
     with pytest.raises(AgentLoopError, match="active run"):
-        create_followup_run(session, store.list_runs(session.session_id), "too early")
+        create_followup_run(session, store.list_runs(session.session_id))

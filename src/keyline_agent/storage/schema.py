@@ -6,14 +6,7 @@ import sqlite3
 
 from keyline_agent.storage.errors import StorageError
 
-SCHEMA_VERSION = 17
-
-_WORKTREES = """
-CREATE TABLE worktrees (
-    owner_run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE RESTRICT,
-    record_json TEXT NOT NULL
-);
-"""
+SCHEMA_VERSION = 18
 
 _SCHEMA = """
 CREATE TABLE sessions (
@@ -40,7 +33,6 @@ CREATE TABLE runs (
     agent_spec_id TEXT NOT NULL CHECK (length(trim(agent_spec_id)) > 0),
     context_scope_id TEXT NOT NULL,
     workspace_owner_id TEXT REFERENCES runs(run_id) ON DELETE RESTRICT,
-    goal TEXT NOT NULL,
     status TEXT NOT NULL,
     plan_json TEXT NOT NULL,
     final_summary TEXT,
@@ -112,37 +104,33 @@ CREATE TABLE secret_handles (
     updated_at TEXT NOT NULL
 );
 
+CREATE TABLE worktrees (
+    owner_run_id TEXT PRIMARY KEY REFERENCES runs(run_id) ON DELETE RESTRICT,
+    record_json TEXT NOT NULL
+);
+
 CREATE INDEX runs_session_sequence ON runs(session_id, sequence);
+CREATE INDEX messages_origin_sequence ON messages(origin_run_id, sequence);
 CREATE INDEX tool_runs_run_position ON tool_runs(run_id, position);
 CREATE INDEX dependencies_run_status ON dependencies(run_id, status);
 CREATE INDEX secret_handles_run_status ON secret_handles(run_id, status);
-""" + _WORKTREES
+"""
 
 
 def initialize_schema(connection: sqlite3.Connection) -> None:
     """Create a fresh database or reject an incompatible development schema."""
     version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-    if version == 0:
-        connection.executescript(_SCHEMA)
-        connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+    if version == SCHEMA_VERSION:
         return
-    if version in {15, 16}:
-        connection.execute("BEGIN IMMEDIATE")
-        version = int(connection.execute("PRAGMA user_version").fetchone()[0])
-        if version == 15:
-            connection.execute(
-                "ALTER TABLE runs ADD COLUMN workspace_owner_id TEXT "
-                "REFERENCES runs(run_id) ON DELETE RESTRICT"
-            )
-            connection.execute(_WORKTREES)
-        if version in {15, 16}:
-            # Old checkpoints describe a derived view. The transcript is authoritative.
-            connection.execute("DELETE FROM context_checkpoints")
-            connection.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-        connection.commit()
-        return
-    if version != SCHEMA_VERSION:
-        raise StorageError(
-            f"Database schema {version} is incompatible with current development "
-            f"schema {SCHEMA_VERSION}; start with a new database"
+    if (
+        version == 0
+        and connection.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None
+    ):
+        connection.executescript(
+            f"BEGIN IMMEDIATE; {_SCHEMA} PRAGMA user_version = {SCHEMA_VERSION}; COMMIT;"
         )
+        return
+    raise StorageError(
+        f"Database schema {version} is incompatible with current development "
+        f"schema {SCHEMA_VERSION}; use a new database"
+    )

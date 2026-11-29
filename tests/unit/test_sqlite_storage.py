@@ -11,6 +11,8 @@ from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.runtime.persistence import RunStore
 from keyline_agent.runtime.state import (
     Dependency,
+    PlanStatus,
+    PlanStep,
     Run,
     RunStatus,
     Session,
@@ -21,7 +23,6 @@ from keyline_agent.storage.sqlite import SQLiteStateStore
 
 def _waiting_run(session: Session) -> tuple[Run, list[ModelMessage]]:
     run = Run(
-        goal="选择发布颜色",
         session_id=session.session_id,
         model_name="deepseek-v4-flash",
         max_steps=7,
@@ -32,7 +33,7 @@ def _waiting_run(session: Session) -> tuple[Run, list[ModelMessage]]:
     messages = [
             ModelMessage(
                 role="user",
-                content=({"type": "text", "text": run.goal},),
+                content=({"type": "text", "text": "选择发布颜色"},),
                 run_id=run.run_id,
             ),
             ModelMessage(
@@ -83,7 +84,7 @@ def test_schema_initialization_and_session_run_round_trip(tmp_path: Path) -> Non
     loaded_session = reopened.load_session(session.session_id)
     loaded_run = reopened.load_run(run.run_id)
 
-    assert loaded_run.goal == "选择发布颜色"
+    assert store.initial_request(loaded_run.run_id) == "选择发布颜色"
     assert loaded_run.status is RunStatus.WAITING
     assert loaded_run.model_turns == 2
     assert loaded_run.max_steps == 7
@@ -129,10 +130,9 @@ def test_messages_are_append_only_and_support_range_queries(tmp_path: Path) -> N
     session = Session(workspace=tmp_path)
     store.create_session(session)
     run, messages = _waiting_run(session)
-    store.create_run(session, run)
-
     first = tuple(messages[:2])
-    first_appended = store.checkpoint_run(session, run, first)
+    first_appended = store.create_run(session, run, first[:1])
+    first_appended += store.checkpoint_run(session, run, first[1:])
     with sqlite3.connect(database) as connection:
         original_rows = connection.execute(
             "SELECT sequence, content_json FROM messages ORDER BY sequence"
@@ -206,13 +206,18 @@ def test_context_checkpoint_is_small_separate_metadata_with_revision_cas(
         store.load_context_checkpoint(run.context_scope_id)
 
 
-def test_checkpoint_distinguishes_old_format_from_missing_compaction(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    "missing", ["compaction", "memory_snapshot", "format_version", "plan_snapshot", "plan_run_id"],
+)
+def test_incomplete_checkpoint_is_rejected_without_changing_transcript(
+    tmp_path: Path, missing: str,
+) -> None:
     store = SQLiteStateStore(tmp_path / "keyline.db")
     session = Session(workspace=tmp_path)
     store.create_session(session)
     run, messages = _waiting_run(session)
     transcript = store.create_run(session, run, tuple(messages))
-    saved = store.save_context_checkpoint(
+    store.save_context_checkpoint(
         run.context_scope_id,
         ContextCheckpoint(
             source_message_count=len(transcript),
@@ -225,7 +230,8 @@ def test_checkpoint_distinguishes_old_format_from_missing_compaction(tmp_path: P
     with sqlite3.connect(store.database_path) as connection:
         snapshot = connection.execute("SELECT snapshot_json FROM context_checkpoints").fetchone()[0]
         incomplete = json.loads(snapshot)
-        del incomplete["compaction"]
+        target = incomplete["compaction"] if missing.startswith("plan_") else incomplete
+        del target[missing]
         connection.execute(
             "UPDATE context_checkpoints SET snapshot_json = ?", (json.dumps(incomplete),),
         )
@@ -234,70 +240,21 @@ def test_checkpoint_distinguishes_old_format_from_missing_compaction(tmp_path: P
         store.load_context_checkpoint(run.context_scope_id)
     assert tuple(store.read_messages(run.context_scope_id)) == transcript
 
-    phase_two = json.loads(snapshot)
-    del phase_two["memory_snapshot"]
-    with sqlite3.connect(store.database_path) as connection:
-        connection.execute(
-            "UPDATE context_checkpoints SET snapshot_json = ?", (json.dumps(phase_two),),
-        )
-    with pytest.raises(StorageError, match="checkpoint fields are invalid"):
-        store.load_context_checkpoint(run.context_scope_id)
-
-    del phase_two["format_version"]
-    with sqlite3.connect(store.database_path) as connection:
-        connection.execute(
-            "UPDATE context_checkpoints SET snapshot_json = ?", (json.dumps(phase_two),),
-        )
-    assert store.load_context_checkpoint(run.context_scope_id) == saved
-
-    legacy = {**incomplete, "stale_mask_through": [2, 0]}
-    del legacy["memory_snapshot"]
-    del legacy["format_version"]
-    with sqlite3.connect(store.database_path) as connection:
-        connection.execute(
-            "UPDATE context_checkpoints SET snapshot_json = ?", (json.dumps(legacy),),
-        )
-    assert store.load_context_checkpoint(run.context_scope_id) == ContextCheckpoint(
-        source_message_count=len(transcript), revision=saved.revision,
-    )
-    assert tuple(store.read_messages(run.context_scope_id)) == transcript
-
-
-def test_migration_discards_derived_checkpoint_and_preserves_transcript(tmp_path: Path) -> None:
-    database = tmp_path / "keyline.db"
-    store = SQLiteStateStore(database)
-    session = Session(workspace=tmp_path)
-    store.create_session(session)
-    run, messages = _waiting_run(session)
-    transcript = store.create_run(session, run, tuple(messages))
-    durable_run = store.load_run(run.run_id)
-    with sqlite3.connect(database) as connection:
-        connection.execute("PRAGMA user_version = 16")
-        connection.execute(
-            "UPDATE context_checkpoints SET revision = ?, snapshot_json = ? WHERE scope_id = ?",
-            (1, '{"format":{"version":1},"state":{"episodes":[]}}', run.context_scope_id),
-        )
-
-    reopened = SQLiteStateStore(database)
-    assert reopened.load_context_checkpoint(run.context_scope_id) is None
-    assert tuple(reopened.read_messages(run.context_scope_id)) == transcript
-    assert reopened.load_run(run.run_id) == durable_run
-    assert reopened.load_context_scope(run.context_scope_id).is_tail(run)
-    assert reopened.save_context_checkpoint(
-        run.context_scope_id, ContextCheckpoint(source_message_count=len(messages)),
-    ).revision == 1
-
-
-@pytest.mark.parametrize("old_version", [7, 11])
+@pytest.mark.parametrize("old_version", [0, 15, 16, 17])
 def test_incompatible_development_schema_is_rejected(
     tmp_path: Path, old_version: int
 ) -> None:
     database = tmp_path / "keyline.db"
     with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE existing_data (value TEXT)")
+        connection.execute("INSERT INTO existing_data VALUES ('keep existing state')")
         connection.execute(f"PRAGMA user_version = {old_version}")
+    original = database.read_bytes()
 
     with pytest.raises(StorageError, match="incompatible with current development schema"):
         SQLiteStateStore(database)
+
+    assert database.read_bytes() == original
 
 
 def test_environment_api_key_is_not_written_to_database(
@@ -325,7 +282,7 @@ def test_checkpoint_failure_rolls_back_the_complete_snapshot(tmp_path: Path) -> 
     loaded_session = store.load_session(session.session_id)
     loaded_run = store.load_run(run.run_id)
     original_messages = tuple(store.read_messages(run.context_scope_id))
-    loaded_run.plan = ["must roll back"]
+    loaded_run.plan = [PlanStep("must roll back", PlanStatus.PENDING)]
     pending = (
         ModelMessage(
             role="user",
@@ -340,7 +297,7 @@ def test_checkpoint_failure_rolls_back_the_complete_snapshot(tmp_path: Path) -> 
     assert store.load_run(run.run_id).plan == []
 
 
-def test_run_goal_cannot_change_after_creation(tmp_path: Path) -> None:
+def test_run_agent_cannot_change_after_creation(tmp_path: Path) -> None:
     store = SQLiteStateStore(tmp_path / "keyline.db")
     session = Session(workspace=tmp_path)
     store.create_session(session)
@@ -348,9 +305,9 @@ def test_run_goal_cannot_change_after_creation(tmp_path: Path) -> None:
     store.create_run(session, run, tuple(messages))
     loaded_session = store.load_session(session.session_id)
     loaded_run = store.load_run(run.run_id)
-    loaded_run.goal = "different goal"
+    loaded_run.agent_spec_id = "different"
 
     with pytest.raises(StorageError, match="invalid session membership"):
         store.checkpoint_run(loaded_session, loaded_run)
 
-    assert store.load_run(run.run_id).goal == "选择发布颜色"
+    assert store.load_run(run.run_id).agent_spec_id == "test"

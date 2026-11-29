@@ -252,17 +252,8 @@ def _checkpoint(
     store: RunStore,
     context_manager: AgentContextManager,
     pending_messages: list[ModelMessage],
-    *,
-    create: bool = False,
 ) -> None:
-    messages = tuple(pending_messages)
-    if create:
-        store.create_run(session, run, messages)
-        pending_messages.clear()
-        _sync_context(run, store, context_manager)
-        return
-    else:
-        appended = store.checkpoint_run(session, run, messages)
+    appended = store.checkpoint_run(session, run, tuple(pending_messages))
     pending_messages.clear()
     scope = store.load_context_scope(run.context_scope_id)
     context_manager.ingest_messages(scope, appended)
@@ -518,7 +509,9 @@ async def _run_turns(
                         if call.name == PLAN_TOOL.name:
                             if result.ok:
                                 messages_after_checkpoint.append(
-                                    "Plan updated: " + " | ".join(run.plan)
+                                    "Plan updated: " + " | ".join(
+                                        f"[{step.status}] {step.text}" for step in run.plan
+                                    ) if run.plan else "Plan cleared"
                                 )
                             else:
                                 messages_after_checkpoint.append(
@@ -565,12 +558,34 @@ def _terminate_run(run: Run, status: RunStatus, error: str) -> None:
         run.transition(status)
 
 
+def initialize_run(
+    session: Session, run: Run, request: str, *, store: RunStore, agent_spec: AgentSpec,
+) -> None:
+    """Persist a runnable Run and its original request in one transaction."""
+    if not request.strip():
+        raise AgentLoopError("Run request must not be empty")
+    if run.max_steps < 0:
+        raise ValueError("max_steps must be >= 0")
+    if run.status is not RunStatus.CREATED:
+        raise AgentLoopError("Only a newly created run can be started")
+    if run.session_id != session.session_id:
+        raise AgentLoopError(f"Run {run.run_id} does not belong to the session")
+    if store.has_run_messages(run.run_id):
+        raise AgentLoopError(f"Run {run.run_id} already has model messages")
+    run.model_name = model_name_for_run(run, agent_spec)
+    session.workspace = session.workspace.resolve()
+    run.transition(RunStatus.RUNNING)
+    prompt = ModelMessage("user", ({"type": "text", "text": request},), run.run_id)
+    store.create_run(session, run, (prompt,))
+
+
 async def start_run(
     session: Session,
     run: Run,
     model: ModelAdapter,
     registry: ToolRegistry,
     *,
+    request: str,
     emit: EmitCallback | None = None,
     store: RunStore,
     secret_command_runner: SecretCommandRunner | None = None,
@@ -582,16 +597,6 @@ async def start_run(
     """Start one user-request run and execute until terminal state or a wait."""
     scheduler = scheduler or (delegation.scheduler if delegation else CooperativeScheduler())
     with scheduler.run_scope(run):
-        if run.max_steps < 0:
-            raise ValueError("max_steps must be >= 0")
-        if run.status is not RunStatus.CREATED:
-            raise AgentLoopError("Only a newly created run can be started")
-        if run.session_id != session.session_id:
-            raise AgentLoopError(f"Run {run.run_id} does not belong to the session")
-        if store.has_run_messages(run.run_id):
-            raise AgentLoopError(f"Run {run.run_id} already has model messages")
-        run.model_name = model_name_for_run(run, agent_spec)
-
         output = emit or (lambda _message: None)
         model = scheduler.model(model)
         current_context_manager = context_manager or AgentContextManager(
@@ -599,23 +604,8 @@ async def start_run(
             scope_id=run.context_scope_id,
         )
         current_context_manager.bind_scope(run.context_scope_id)
-        session.workspace = session.workspace.resolve()
-        run.transition(RunStatus.RUNNING)
-        pending_messages = [
-            ModelMessage(
-                role="user",
-                content=({"type": "text", "text": run.goal},),
-                run_id=run.run_id,
-            )
-        ]
-        _checkpoint(
-            session,
-            run,
-            store,
-            current_context_manager,
-            pending_messages,
-            create=True,
-        )
+        initialize_run(session, run, request, store=store, agent_spec=agent_spec)
+        _sync_context(run, store, current_context_manager)
         output(f"Run started: {run.run_id}")
         return await _run_turns(
             session,

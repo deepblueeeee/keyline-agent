@@ -12,7 +12,14 @@ from keyline_agent.context.manager import AgentContextManager
 from keyline_agent.models.errors import ModelProviderError
 from keyline_agent.models.protocol import ModelMessage, ModelTurn
 from keyline_agent.models.scripted import ScriptedModel
-from keyline_agent.runtime.state import Dependency, DependencyKind, Run, Session
+from keyline_agent.runtime.state import (
+    Dependency,
+    DependencyKind,
+    PlanStatus,
+    PlanStep,
+    Run,
+    Session,
+)
 from keyline_agent.storage.errors import StorageError
 from tests.history_support import compaction_turn, ingest, run_async
 
@@ -26,7 +33,7 @@ def setup_context(
     path: Path, *, recent: int = 250, window: int = 12_000, trigger: float = 0.25,
 ) -> tuple[Session, Run, AgentContextManager]:
     session = Session(workspace=path)
-    run = Run(goal="Fix the parser", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
     policy = ContextBudgetPolicy(
         context_window_tokens=window,
         reserved_output_tokens=0,
@@ -50,7 +57,7 @@ def payload(model: ScriptedModel, index: int = 0):
 @run_async
 async def test_compaction_rolls_memory_and_replaces_the_anchored_handoff(tmp_path: Path) -> None:
     session, run, manager = setup_context(tmp_path, recent=100)
-    run.plan.append("Verify the parser")
+    run.plan.append(PlanStep("Verify the parser", PlanStatus.IN_PROGRESS))
     dependency = Dependency(tool_call_id="ask", kind=DependencyKind.TEXT, prompt="Which version?")
     run.add_dependency(dependency)
     recent = message("Use Python 3.11 or later", run.run_id)
@@ -72,16 +79,23 @@ async def test_compaction_rolls_memory_and_replaces_the_anchored_handoff(tmp_pat
     assert request["messages_to_compress"] == [history[0].as_dict()]
     assert request["retained_messages"] == [recent.as_dict()]
     assert request["runtime_state"]["agent_instructions"] == "Recover malformed input."
-    assert request["runtime_state"]["plan"] == ["Verify the parser"]
+    assert request["runtime_state"]["plan"] == [
+        {"text": "Verify the parser", "status": "in_progress"},
+    ]
     assert request["runtime_state"]["dependencies"][0]["dependency_id"] == dependency.dependency_id
-    assert "Verify the parser" in first.system_prompt
+    assert "Verify the parser" not in first.system_prompt
     assert first.messages[0].content[0]["text"] == "Working Memory\nEarlier topic discussed"
     assert first.messages[1] == recent
     assert first.messages[2].role == "assistant" and "First snapshot" in str(first.messages[2])
     assert first.messages[-1].role == "user"
+    assert run.run_id in first.messages[-1].content[0]["text"]
+    assert json.loads(first.messages[-1].content[0]["text"].splitlines()[-1]) == [
+        {"text": "Verify the parser", "status": "in_progress"},
+    ]
     assert manager.message_count(session.context_scope) == 2
     assert len(model.contexts) == 1
 
+    run.plan = [PlanStep("Verify the parser", PlanStatus.COMPLETED)]
     new_messages = (message("Changed parser " + "y" * 3200), message("Please verify"))
     ingest(manager, session, new_messages, start=2)
     assert manager.build(session, run).messages == (*first.messages, *new_messages)
@@ -98,6 +112,9 @@ async def test_compaction_rolls_memory_and_replaces_the_anchored_handoff(tmp_pat
     assert second.messages[1] == new_messages[1]
     assert "Second snapshot" in str(second.messages[-2])
     assert "First snapshot" not in str(second.messages)
+    assert json.loads(second.messages[-1].content[0]["text"].splitlines()[-1]) == [
+        {"text": "Verify the parser", "status": "completed"},
+    ]
     assert manager.message_count(session.context_scope) == 4
 
 

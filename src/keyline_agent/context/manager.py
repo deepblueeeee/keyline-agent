@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Awaitable, Callable, Iterable
 from copy import deepcopy
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from keyline_agent.context.budget import (
@@ -128,6 +128,8 @@ class AgentContextManager:
 
         state = runtime_state(run, Path(context.workspace))
         state["agent_instructions"] = instructions
+        plan = tuple(run.plan)
+        state["plan"] = [asdict(step) for step in plan]
         retained_from = first + boundary
         request = compaction_request(context, previous, replaced, retained, state, retained_from)
         estimate_before = estimate_model_context(context, tools, self.estimator)
@@ -138,6 +140,7 @@ class AgentContextManager:
         result = CompactionResult.from_turn(await model.complete(request, ()))
         compaction = ContextCompaction(
             result.working_memory, result.handoff, retained_from, count, cut,
+            plan_snapshot=plan, plan_run_id=run.run_id if plan else None,
         )
         def candidate_for(memory: str) -> ModelContext:
             visible = render_history(messages[boundary:], compaction, memory)

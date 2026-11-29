@@ -16,6 +16,7 @@ from keyline_agent.context.state import (
     Handoff,
     SequencedMessage,
     TextRetention,
+    plain_text,
 )
 from keyline_agent.models.protocol import ModelMessage
 from keyline_agent.runtime.errors import InvalidStateTransitionError
@@ -38,6 +39,7 @@ from keyline_agent.runtime.state import (
     WorkspaceBinding,
     Worktree,
     WorktreeStatus,
+    parse_plan,
     utc_now,
 )
 from keyline_agent.storage.errors import (
@@ -144,12 +146,15 @@ class SQLiteStateStore(RunStore):
         self,
         session: Session,
         run: Run,
-        messages: tuple[ModelMessage, ...] = (),
+        messages: tuple[ModelMessage, ...],
         *,
         worktree: Worktree | None = None,
         initial_checkpoint: ContextCheckpoint | None = None,
     ) -> tuple[SequencedMessage, ...]:
         """Atomically create a run and append its prompt to its context scope."""
+        request = plain_text(messages[0]) if messages and messages[0].role == "user" else None
+        if request is None or not request.strip():
+            raise StorageError("A new run requires an initial user request")
         try:
             updated_at = utc_now()
             with self._connect() as connection:
@@ -448,9 +453,7 @@ class SQLiteStateStore(RunStore):
                     (run_id,),
                 )
             ]
-            plan = _load_json(row["plan_json"], "run plan")
-            if not isinstance(plan, list) or any(not isinstance(item, str) for item in plan):
-                raise StorageError(f"Run {run_id} has an invalid stored plan")
+            plan = parse_plan(_load_json(row["plan_json"], "run plan"))
             return Run(
                 run_id=str(row["run_id"]),
                 session_id=str(row["session_id"]),
@@ -461,7 +464,6 @@ class SQLiteStateStore(RunStore):
                 agent_spec_id=row["agent_spec_id"],
                 context_scope_id=str(row["context_scope_id"]),
                 workspace_binding=WorkspaceBinding(row["workspace_owner_id"]),
-                goal=str(row["goal"]),
                 status=RunStatus(row["status"]),
                 plan=plan,
                 tool_runs=tool_runs,
@@ -500,7 +502,7 @@ class SQLiteStateStore(RunStore):
             """
             SELECT session_id, sequence, previous_run_id, parent_run_id,
                    delegation_tool_call_id,
-                   agent_spec_id, context_scope_id, goal, workspace_owner_id
+                   agent_spec_id, context_scope_id, workspace_owner_id
             FROM runs WHERE run_id = ?
             """,
             (run.run_id,),
@@ -515,13 +517,12 @@ class SQLiteStateStore(RunStore):
             row["delegation_tool_call_id"],
             row["agent_spec_id"],
             str(row["context_scope_id"]),
-            str(row["goal"]),
             row["workspace_owner_id"],
         )
         expected = (
             run.session_id, run.sequence, run.previous_run_id, run.parent_run_id,
             run.delegation_tool_call_id,
-            run.agent_spec_id, run.context_scope_id, run.goal,
+            run.agent_spec_id, run.context_scope_id,
             run.workspace_binding.worktree_owner_id,
         )
         if membership != expected or run.session_id != session.session_id:
@@ -535,10 +536,10 @@ class SQLiteStateStore(RunStore):
             INSERT INTO runs (
                 run_id, session_id, sequence, previous_run_id, parent_run_id,
                 delegation_tool_call_id,
-                agent_spec_id, context_scope_id, goal, status,
+                agent_spec_id, context_scope_id, status,
                 plan_json, final_summary, error, model_name, model_turns,
                 max_steps, created_at, updated_at, workspace_owner_id
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 run.run_id,
@@ -549,9 +550,8 @@ class SQLiteStateStore(RunStore):
                 run.delegation_tool_call_id,
                 run.agent_spec_id,
                 run.context_scope_id,
-                run.goal,
                 run.status.value,
-                _dump_json(run.plan),
+                _dump_json([asdict(step) for step in run.plan]),
                 run.final_summary,
                 run.error,
                 run.model_name,
@@ -594,7 +594,7 @@ class SQLiteStateStore(RunStore):
             """,
             (
                 run.status.value,
-                _dump_json(run.plan),
+                _dump_json([asdict(step) for step in run.plan]),
                 run.final_summary,
                 run.error,
                 run.model_name,
@@ -710,6 +710,25 @@ class SQLiteStateStore(RunStore):
                     "SELECT 1 FROM messages WHERE origin_run_id = ? LIMIT 1", (run_id,)
                 ).fetchone() is not None
         except (OSError, sqlite3.Error) as exc:
+            raise _storage_error(exc) from None
+
+    def initial_request(self, run_id: str) -> str | None:
+        try:
+            with self._connect() as connection:
+                row = connection.execute(
+                    """
+                    SELECT role, content_json FROM messages
+                    WHERE origin_run_id = ? ORDER BY sequence LIMIT 1
+                    """,
+                    (run_id,),
+                ).fetchone()
+                if row is None or row["role"] != "user":
+                    return None
+                content = _load_json(row["content_json"], "initial user message")
+                if not isinstance(content, list) or any(not isinstance(b, dict) for b in content):
+                    raise StorageError("Invalid content in initial user message")
+                return plain_text(ModelMessage("user", tuple(content), run_id))
+        except (OSError, TypeError, ValueError, sqlite3.Error) as exc:
             raise _storage_error(exc) from None
 
     def load_context_checkpoint(self, scope_id: str) -> ContextCheckpoint | None:
@@ -890,27 +909,22 @@ def _load_context_checkpoint(value: str, revision: int) -> ContextCheckpoint:
         raise StorageError("Stored context checkpoint is not an object")
     try:
         measurement = state["token_measurement"]
-        format_fields = state.keys() - {
+        if state.keys() != {
             "source_message_count", "max_tool_result_tokens", "token_measurement",
-        }
-        if format_fields == {"compaction", "memory_snapshot", "format_version"}:
-            if type(state["format_version"]) is not int or state["format_version"] != 1:
-                raise ValueError
-            raw = state["compaction"]
-        elif format_fields == {"compaction"}:
-            raw = state["compaction"]
-        elif format_fields == {"stale_mask_through"}:
-            # Phase 1 had recoverable raw history and a disposable masking cursor.
-            raw = None
-        else:
+            "compaction", "memory_snapshot", "format_version",
+        } or type(state["format_version"]) is not int or state["format_version"] != 1:
             raise ValueError
+        raw = state["compaction"]
         compaction = None
         if raw is not None:
             raw["handoff"] = Handoff(**raw["handoff"])
             if raw["truncation"] is not None:
                 raw["truncation"] = TextRetention(**raw["truncation"])
+            raw["plan_snapshot"] = tuple(parse_plan(raw["plan_snapshot"]))
+            if "plan_run_id" not in raw:
+                raise ValueError
             compaction = ContextCompaction(**raw)
-        memory = state.get("memory_snapshot", "")
+        memory = state["memory_snapshot"]
         if not isinstance(memory, str):
             raise ValueError
         memory.encode("utf-8")

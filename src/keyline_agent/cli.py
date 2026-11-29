@@ -49,6 +49,7 @@ from keyline_agent.runtime.loop import (
     context_manager_for_run,
     continue_run,
     initial_context_checkpoint,
+    initialize_run,
     prepare_run_for_resume,
     start_run,
 )
@@ -352,23 +353,23 @@ def _print_terminal_run(run: Run) -> int:
     )
 
 
-def _read_next_goal(session: Session) -> str | None:
+def _read_next_request(session: Session) -> str | None:
     if not sys.stdin.isatty():
         return None
     print(f"\nSession {session.session_id} is ready for the next request.")
     while True:
         try:
-            goal = input("You: ").strip()
+            request = input("You: ")
         except EOFError:
             print()
             return None
         except KeyboardInterrupt as exc:
             print()
             raise UserCancelledError("User exited the session prompt") from exc
-        if goal == "/exit":
+        if request.strip() == "/exit":
             return None
-        if goal:
-            return goal
+        if request.strip():
+            return request
         print("Request must not be empty. Enter /exit to leave the session.")
 
 
@@ -385,12 +386,12 @@ async def _process_current_run(
     scheduler: CooperativeScheduler | None = None,
     terminal: TerminalInput | None = None,
 ) -> tuple[int, Run]:
+    if run.parent_run_id is not None:
+        run = store.load_run(run.parent_run_id)
     if run.status is RunStatus.PAUSED:
         print(format_run_message(run, "Adjust the turn limit with resume --max-steps."))
         return _WAITING_EXIT_CODE, run
-    if run.status in {RunStatus.COMPLETED, RunStatus.FAILED, RunStatus.CANCELLED}:
-        return _print_terminal_run(run), run
-    if run.status not in {RunStatus.CREATED, RunStatus.WAITING, RunStatus.RUNNING}:
+    if run.status not in {RunStatus.WAITING, RunStatus.RUNNING}:
         return _print_terminal_run(run), run
 
     terminal = terminal or TerminalInput()
@@ -405,22 +406,7 @@ async def _process_current_run(
     current_model = delegation.scheduler.model(current_model)
     current_context = context_manager_for_run(context_managers, run, agent_spec)
     try:
-        if run.status is RunStatus.CREATED:
-            run = await start_run(
-                session,
-                run,
-                current_model,
-                registry,
-                emit=reporter,
-                store=store,
-                secret_command_runner=secret_command_runner,
-                context_manager=current_context,
-                agent_spec=agent_spec,
-                delegation=delegation,
-            )
-            if run.status is RunStatus.WAITING and not run.open_dependencies():
-                return _WAITING_EXIT_CODE, run
-        elif run.status is RunStatus.RUNNING:
+        if run.status is RunStatus.RUNNING:
             run = await delegation.scheduler.advance_runnable(
                 run,
                 lambda runnable: resume_run(
@@ -442,8 +428,6 @@ async def _process_current_run(
                 emit=reporter,
                 secret_command_runner=secret_command_runner,
             )
-            if run.status is RunStatus.WAITING and not run.open_dependencies():
-                return _WAITING_EXIT_CODE, run
         return await _drive_run(
             session,
             run,
@@ -486,7 +470,7 @@ async def _drive_session(
     terminal = terminal or TerminalInput()
     context_managers = ActiveContextManagers()
     scheduler = CooperativeScheduler(max_model_requests)
-    result_code, run = await _settle_run(
+    result_code, run = await _process_current_run(
         session,
         run,
         registry,
@@ -503,14 +487,15 @@ async def _drive_session(
         return result_code
 
     while True:
-        goal = _read_next_goal(session)
-        if goal is None:
+        request = _read_next_request(session)
+        if request is None:
             return 0
         runs = store.list_runs(session.session_id)
-        run = create_followup_run(
-            session, runs, goal, max_steps=_spec_for_run(run, agent_specs).default_max_steps,
-        )
-        result_code, run = await _settle_run(
+        spec = _spec_for_run(run, agent_specs)
+        run = create_followup_run(session, runs, max_steps=spec.default_max_steps)
+        initialize_run(session, run, request, store=store, agent_spec=spec)
+        print(format_run_message(run, f"Run started: {run.run_id}"), flush=True)
+        result_code, run = await _process_current_run(
             session,
             run,
             registry,
@@ -526,32 +511,12 @@ async def _drive_session(
             return result_code
 
 
-async def _settle_run(
-    session: Session,
-    run: Run,
-    registry: ToolRegistry,
-    store: RunStore,
-    secret_writer: SecretWriter,
-    secret_command_runner: SecretCommandRunner,
-    agent_specs: Mapping[str, AgentSpec],
-    context_managers: ActiveContextManagers,
-    initial_model: ModelAdapter | None = None,
-    scheduler: CooperativeScheduler | None = None,
-    terminal: TerminalInput | None = None,
-) -> tuple[int, Run]:
-    """Advance the parent while its child tasks route and resume their own waits."""
-    if run.parent_run_id is not None:
-        run = store.load_run(run.parent_run_id)
-    return await _process_current_run(
-        session, run, registry, store, secret_writer, secret_command_runner, agent_specs,
-        context_managers, initial_model, scheduler, terminal,
-    )
-
-
 async def _run_real(args: argparse.Namespace) -> int:
     workspace = Path(args.repo).expanduser().resolve()
     if not workspace.is_dir():
         raise KeylineError(f"Repository directory does not exist: {workspace}")
+    if not args.request.strip():
+        raise KeylineError("Run request must not be empty")
     settings = load_runtime_settings(model_override=args.model)
     _announce_approval_mode(settings.approval_mode)
     store = _state_store()
@@ -564,17 +529,24 @@ async def _run_real(args: argparse.Namespace) -> int:
     )
     agent_specs = _agent_specs(settings, registry)
     main_spec = agent_specs["main"]
-    model = _create_real_model(main_spec.model_name)
     run = create_initial_run(
         session,
-        args.request,
         model_name=main_spec.model_name,
         max_steps=(main_spec.default_max_steps if args.max_steps is None else args.max_steps),
         agent_spec_id=main_spec.spec_id,
     )
-    initial_checkpoint = await run_blocking(lambda: initial_context_checkpoint(workspace, print))
-    store.create_session(session, initial_checkpoint=initial_checkpoint)
+    model = _create_real_model(main_spec.model_name)
+    try:
+        initial_checkpoint = await run_blocking(
+            lambda: initial_context_checkpoint(workspace, print)
+        )
+        store.create_session(session, initial_checkpoint=initial_checkpoint)
+        initialize_run(session, run, args.request, store=store, agent_spec=main_spec)
+    except BaseException:
+        await close_model(model)
+        raise
     print(f"Session created: {session.session_id}")
+    print(format_run_message(run, f"Run started: {run.run_id}"), flush=True)
     secret_writer, secret_command_runner = _create_secret_capabilities(
         _approval_callback(settings.approval_mode, with_secret=True, terminal=terminal),
         _async_approval_callback(settings.approval_mode, terminal, with_secret=True),
@@ -660,12 +632,12 @@ def _list_sessions(_args: argparse.Namespace) -> int:
             print(f"{session.session_id}  empty      {session.created_at}  [{session.workspace}]")
             continue
         run = latest_run(session, runs)
-        goal = run.goal.replace("\n", " ")
-        if len(goal) > 60:
-            goal = goal[:57] + "..."
+        request = (store.initial_request(run.run_id) or "(request unavailable)").replace("\n", " ")
+        if len(request) > 60:
+            request = request[:57] + "..."
         print(
             f"{session.session_id}  {run.status.value:<9}  {run.updated_at}  "
-            f"{goal}  [{session.workspace}]"
+            f"{request}  [{session.workspace}]"
         )
     return 0
 
@@ -680,10 +652,10 @@ def _inspect_session(args: argparse.Namespace) -> int:
     print(f"Latest run messages: {store.message_count(runs[-1].context_scope_id) if runs else 0}")
     print("Runs:")
     for run in runs:
-        goal = run.goal.replace("\n", " ")
+        request = (store.initial_request(run.run_id) or "(request unavailable)").replace("\n", " ")
         print(
             f"  - #{run.sequence} {run.run_id} agent={run.agent_spec_id} [{run.status.value}] "
-            f"{run.model_turns}/{run.max_steps or 'unlimited'} {goal}"
+            f"{run.model_turns}/{run.max_steps or 'unlimited'} {request}"
         )
         for dependency in run.open_dependencies():
             print(
@@ -704,7 +676,7 @@ def _inspect_run(args: argparse.Namespace) -> int:
     print(f"Session:     {run.session_id}")
     print(f"Sequence:    {run.sequence}")
     print(f"Status:      {run.status.value}")
-    print(f"Goal:        {run.goal}")
+    print(f"Request:     {store.initial_request(run.run_id) or '(unavailable)'}")
     workspace = worktree.path if worktree else (session.workspace if owner_id is None else None)
     print(f"Workspace:   {workspace or '(unavailable)'}")
     if worktree is not None:
@@ -727,7 +699,7 @@ def _inspect_run(args: argparse.Namespace) -> int:
     print("Plan:")
     if run.plan:
         for step in run.plan:
-            print(f"  - {step}")
+            print(f"  - [{step.status}] {step.text}")
     else:
         print("  (not set)")
     print("Dependencies:")
@@ -793,7 +765,10 @@ def add(left: int, right: int) -> int:
                 ToolCall(
                     "plan-1",
                     "update_plan",
-                    {"steps": ["Implement add", "Run tests"]},
+                    {"steps": [
+                        {"text": "Implement add", "status": "in_progress"},
+                        {"text": "Run tests", "status": "pending"},
+                    ]},
                 )
             ),
             _tool_turn(
@@ -837,7 +812,6 @@ async def _run_demo(_args: argparse.Namespace) -> int:
             definition.name for definition in (*runtime_tool_definitions(), *registry.definitions())
         )
         run = Run(
-            goal="Implement the missing calculator.add function",
             session_id=session.session_id,
             agent_spec_id=demo_spec.spec_id,
             model_name=demo_spec.model_name,
@@ -852,6 +826,7 @@ async def _run_demo(_args: argparse.Namespace) -> int:
             run,
             _demo_model(),
             registry,
+            request="Implement the missing calculator.add function",
             emit=print,
             store=store,
             agent_spec=demo_spec,

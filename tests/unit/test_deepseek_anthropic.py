@@ -54,9 +54,7 @@ async def test_normalizes_thinking_text_and_tool_use() -> None:
     model = DeepSeekAnthropicModel(api_key="canary", client=client)
     context = ModelContext(
         system_prompt="system",
-        goal="goal",
         workspace="/tmp/work",
-        plan=(),
         messages=(
             ModelMessage(
                 "user",
@@ -104,13 +102,14 @@ async def test_loop_round_trips_thinking_and_tool_result(tmp_path: Path) -> None
         ]
     )
     session = Session(workspace=tmp_path)
-    run = Run(goal="inspect", session_id=session.session_id, agent_spec_id="test")
+    run = Run(session_id=session.session_id, agent_spec_id="test")
 
     await start_run(
         session,
         run,
         DeepSeekAnthropicModel(api_key="canary", client=client),
         create_default_registry(lambda _cwd, _argv: True),
+        request="inspect",
         store=fresh_store(tmp_path, session),
         agent_spec=TEST_AGENT_SPEC,
     )
@@ -135,9 +134,7 @@ async def test_adapter_sends_consecutive_user_messages_without_domain_normalizat
     model = DeepSeekAnthropicModel(api_key="canary", client=client)
     context = ModelContext(
         system_prompt="system",
-        goal="goal",
         workspace="/tmp/work",
-        plan=(),
         messages=(
             ModelMessage(
                 "user",
@@ -172,7 +169,7 @@ async def test_provider_error_does_not_leak_api_key() -> None:
     secret = "canary-super-secret"
     client = FakeClient([RuntimeError(secret)])
     model = DeepSeekAnthropicModel(api_key=secret, client=client)
-    context = ModelContext("system", "goal", "/tmp/work", (), ())
+    context = ModelContext("system", "/tmp/work", ())
 
     with pytest.raises(ModelProviderError) as raised:
         await model.complete(context, ())
@@ -193,7 +190,7 @@ async def test_usage_is_normalized_from_mapping_and_sdk_message(sdk_response: bo
     }
     response = Message.model_validate(payload) if sdk_response else payload
     model = DeepSeekAnthropicModel(api_key="canary", client=FakeClient([response]))
-    turn = await model.complete(ModelContext("system", "goal", "/tmp", (), ()), ())
+    turn = await model.complete(ModelContext("system", "/tmp", ()), ())
     assert turn.usage == ModelUsage(
         input_tokens=100, output_tokens=20, cache_write_tokens=30, cache_read_tokens=40,
     )
@@ -213,4 +210,4 @@ async def test_invalid_usage_is_rejected(usage: dict[str, Any]) -> None:
         "content": [{"type": "text", "text": "done"}], "usage": usage,
     }]))
     with pytest.raises(ModelProtocolError, match="token usage"):
-        await model.complete(ModelContext("system", "goal", "/tmp", (), ()), ())
+        await model.complete(ModelContext("system", "/tmp", ()), ())
