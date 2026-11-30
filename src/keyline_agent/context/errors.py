@@ -11,5 +11,5 @@ class ContextPressureError(Exception):
     """Context pressure cannot be resolved with a usable compaction."""
 
 
-class CompactionOutputTruncated(ContextPressureError):
-    """Compaction needs another attempt before the agent can continue."""
+class CompactionPaused(ContextPressureError):
+    """The agent can retry compaction later from its durable context."""

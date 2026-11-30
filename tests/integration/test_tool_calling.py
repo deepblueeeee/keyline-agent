@@ -100,7 +100,7 @@ def test_tool_grading_distinguishes_choice_parameters_and_repeats(trial: Path) -
     assert any("test passed" in block["excerpt"]
                for block in batches["again"]["context"]["visible"])
     assert batches["read"]["context"]["visible"][0]["role"] == "user"
-    assert "/testbed" in batches["read"]["context"]["system_prompt"]
+    assert str(trial / "workspace") in batches["read"]["context"]["system_prompt"]
     for batch in payload["batches"]:
         batch_ids = {call["call_id"] for call in batch["calls"]}
         assert len({call["turn"] for call in batch["calls"]}) == 1

@@ -83,7 +83,8 @@ def agent_setup(workspace: DockerWorkspace, model_name: str) -> tuple[ToolRegist
         spec,
         instructions=spec.instructions
         + (
-            "\nShell, tests and file tools share /testbed in one Linux container with no external "
+            f"\nShell, tests and file tools share {workspace.path} in one Linux container "
+            "with no external "
             "network or host mounts. Files and installed environments within the container, "
             "including /tmp, persist across commands in this Trial. Each command starts a "
             "separate process. Git starts with only the pinned base commit and no remote. "

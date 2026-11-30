@@ -17,7 +17,7 @@ import pytest
 
 from keyline_agent import cli
 from keyline_agent.config.paths import workspace_memory_root
-from keyline_agent.context import ContextBudgetPolicy, ContextPressureError
+from keyline_agent.context import ContextBudgetPolicy
 from keyline_agent.memory.workspace import MEMORY_TOKEN_LIMIT, append_memory, read_memory
 from keyline_agent.models.protocol import ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
@@ -191,8 +191,8 @@ async def test_compaction_atomically_refreshes_snapshot_and_counts_its_tokens(
             await operation
     elif outcome in {"invalid_result", "both_fail"}:
         match = "invalid Working Memory" if outcome == "invalid_result" else "exceeds the hard"
-        with pytest.raises(ContextPressureError, match=match):
-            await operation
+        await operation
+        assert run.error is not None and match in run.error
     else:
         await operation
 
@@ -203,7 +203,7 @@ async def test_compaction_atomically_refreshes_snapshot_and_counts_its_tokens(
     if outcome in {"invalid_result", "checkpoint_write_failed", "both_fail"}:
         assert saved.compaction is None and len(model.contexts) == 1
         expected_status = (
-            RunStatus.RUNNING if outcome == "checkpoint_write_failed" else RunStatus.FAILED
+            RunStatus.RUNNING if outcome == "checkpoint_write_failed" else RunStatus.PAUSED
         )
         assert reopened.load_run(run.run_id).status is expected_status
     else:

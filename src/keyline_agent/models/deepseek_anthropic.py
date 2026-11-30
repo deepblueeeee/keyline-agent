@@ -7,7 +7,7 @@ from typing import Any
 
 import anthropic
 
-from keyline_agent.models.base import ToolDefinition
+from keyline_agent.models.base import ModelLimits, ToolDefinition
 from keyline_agent.models.errors import ModelProtocolError, ModelProviderError
 from keyline_agent.models.protocol import (
     ContentBlock,
@@ -18,9 +18,12 @@ from keyline_agent.models.protocol import (
 )
 
 DEEPSEEK_MAX_OUTPUT_TOKENS = 393_216
+DEEPSEEK_CONTEXT_WINDOW_TOKENS = 1_048_576
 
 
 class DeepSeekAnthropicModel:
+    limits = ModelLimits(DEEPSEEK_CONTEXT_WINDOW_TOKENS, DEEPSEEK_MAX_OUTPUT_TOKENS)
+
     def __init__(
         self,
         *,

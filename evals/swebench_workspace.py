@@ -24,11 +24,13 @@ from keyline_agent.tools.files import read_file
 from keyline_agent.tools.shell import parse_process_arguments
 
 COMMAND_TIMEOUT_SECONDS = 60
-_TESTBED = "/testbed"
+_IMAGE_CHECKOUT = "/testbed"
+_WORKSPACE = "/keyline-workspace"
 _PATH = "/opt/miniconda3/envs/testbed/bin:/usr/local/bin:/usr/bin:/bin"
 _PRIVATE = "/.keyline-agent-eval"
 _BASELINE = f"{_PRIVATE}/baseline.git"
 _TOOL_APP = f"{_PRIVATE}/tools.pyz"
+_PYTHON_ARTIFACTS = f"{_PRIVATE}/python-artifacts.tar"
 _PYTHON = "/opt/miniconda3/bin/python"
 _AGENT = "1000:1000"
 _RETRYABLE_IMAGE_ERRORS = {408, 429, 500, 502, 503, 504}
@@ -53,7 +55,7 @@ def _tool_archive() -> bytes:
 
 
 class DockerWorkspace:
-    path = Path(_TESTBED)
+    path = Path(_WORKSPACE)
 
     def __init__(self, client: DockerClient, base_commit: str, *, image: str) -> None:
         self.client = client
@@ -100,8 +102,14 @@ class DockerWorkspace:
     def prepare(self, *, checkpoint: str | None = None) -> None:
         if self._container is not None:
             raise RuntimeError("Docker workspace already has a container")
+        self.path = Path(_WORKSPACE)
         if checkpoint is None:
             self._ensure_image()
+        else:
+            # Existing checkpoints record their original workspace in the image environment.
+            environment = self.client.images.get(checkpoint).attrs["Config"].get("Env") or ()
+            if f"PYTHONPATH={_IMAGE_CHECKOUT}" in environment:
+                self.path = Path(_IMAGE_CHECKOUT)
         self._container = self.client.containers.create(
             checkpoint or self.image,
             entrypoint=["/bin/sleep"],
@@ -117,10 +125,10 @@ class DockerWorkspace:
             environment={
                 "PATH": _PATH,
                 "HOME": "/tmp",
-                "PYTHONPATH": _TESTBED,
+                "PYTHONPATH": str(self.path),
                 "GIT_CONFIG_COUNT": "1",
                 "GIT_CONFIG_KEY_0": "safe.directory",
-                "GIT_CONFIG_VALUE_0": _TESTBED,
+                "GIT_CONFIG_VALUE_0": str(self.path),
             },
             log_config=LogConfig(
                 type="local", config={"max-size": "4m", "max-file": "1", "compress": "false"}
@@ -152,16 +160,19 @@ class DockerWorkspace:
             raise
 
     def _prepare_checkout(self) -> None:
-        # Only the pinned commit goes into the bare template or the agent's checkout.
+        # Preserve the image's checkout and build artifacts. Expose only the pinned
+        # commit to the agent, in a separate checkout it can write as an unprivileged user.
         self._checked(
             (
                 "/bin/sh", "-ec",
                 f"mkdir -m 755 {_PRIVATE}; "
-                f"git -C {_TESTBED} update-ref refs/heads/eval-base \"$1\"; "
+                f"test -d {_IMAGE_CHECKOUT}; test ! -L {_IMAGE_CHECKOUT}; "
+                f"test \"$(stat -c %u {_IMAGE_CHECKOUT})\" = 0; "
+                f"git -C {_IMAGE_CHECKOUT} update-ref refs/heads/eval-base \"$1\"; "
                 f"git clone -q --bare --depth 1 --single-branch -b eval-base "
-                f"file://{_TESTBED} {_BASELINE}; "
+                f"file://{_IMAGE_CHECKOUT} {_BASELINE}; "
                 f"git --git-dir={_BASELINE} remote remove origin; "
-                f"rm -rf {_TESTBED}; mkdir -m 777 {_TESTBED}",
+                f"mkdir -m 777 {_WORKSPACE}",
                 "sh", self.base_commit,
             ),
             root=True,
@@ -170,14 +181,28 @@ class DockerWorkspace:
             "/bin/sh", "-ec",
             f"cp -R {_BASELINE} .git; git config core.bare false; git reset -q --hard",
         ))
-        if self._checked(("git", "status", "--porcelain", "--untracked-files=all")):
-            raise RuntimeError("The task checkout differs from the pinned base commit")
         if not self.container.put_archive(_PRIVATE, _tool_archive()):
             raise RuntimeError("Could not install the trial's file tools")
+        self._checked((
+            _PYTHON, "-I", "-B", _TOOL_APP, "stage-python-environment",
+            _IMAGE_CHECKOUT, _BASELINE, _WORKSPACE, _PYTHON_ARTIFACTS,
+        ), root=True)
+        self._checked((
+            "tar", "-xf", _PYTHON_ARTIFACTS, "--keep-old-files", "--no-same-owner",
+        ))
+        if self._checked(("git", "status", "--porcelain", "--untracked-files=all")):
+            raise RuntimeError("Checkout is not clean after restoring preinstalled Python files")
+        # Tighten traversal only on the original checkout; its files and modes stay intact.
+        self._checked((
+            "/bin/sh", "-ec",
+            f"if test -n \"$(find {_IMAGE_CHECKOUT} -maxdepth 0 -perm /077 -print)\"; then "
+            f"chmod go-rwx {_IMAGE_CHECKOUT}; fi; rm -- {_PYTHON_ARTIFACTS}",
+        ), root=True)
 
     def _checked(self, argv: tuple[str, ...], *, root: bool = False) -> bytes:
         code, (stdout, stderr) = self.container.exec_run(
-            argv, demux=True, workdir="/" if root else _TESTBED, user="0:0" if root else _AGENT,
+            argv, demux=True, workdir="/" if root else str(self.path),
+            user="0:0" if root else _AGENT,
             environment={
                 "PATH": "/usr/bin:/bin",
                 "GIT_CONFIG_GLOBAL": "/dev/null",

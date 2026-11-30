@@ -9,6 +9,7 @@ import pytest
 from keyline_agent.context import ContextBudgetPolicy, ContextPressureError
 from keyline_agent.context.budget import compact_json, estimate_model_context
 from keyline_agent.context.manager import AgentContextManager
+from keyline_agent.models.base import ModelLimits
 from keyline_agent.models.errors import ModelProviderError
 from keyline_agent.models.protocol import ModelMessage, ModelTurn
 from keyline_agent.models.scripted import ScriptedModel
@@ -277,16 +278,38 @@ async def test_failed_compaction_does_not_commit(
     assert manager.pending_checkpoint(session.context_scope) is None
 
 
+@pytest.mark.parametrize(
+    ("limits", "expected_output"),
+    [
+        (ModelLimits(1_048_576, 393_216), 32_768),
+        (ModelLimits(1_048_576, 16_000), 16_000),
+        (ModelLimits(95_000, 393_216), None),
+    ],
+)
 @run_async
-async def test_compaction_checks_request_budget_before_using_model(tmp_path: Path) -> None:
-    session, run, manager = setup_context(tmp_path, window=5000)
-    ingest(manager, session, (message(r'"\n\t' * 1000), message("new")))
+async def test_compaction_budget_uses_provider_capacity(
+    tmp_path: Path, limits: ModelLimits, expected_output: int | None,
+) -> None:
+    session, run, manager = setup_context(tmp_path, window=65_536)
+    manager.policy = replace(manager.policy, reserved_output_tokens=8192)
+    ingest(manager, session, (message("history " * 8750), message("new")))
     before = manager.build(session, run)
-    model = ScriptedModel([])
-    with pytest.raises(ContextPressureError, match="Compaction input exceeds"):
-        await manager.prepare(session, run, (), model=model, instructions="")
-    assert model.contexts == []
-    assert manager.build(session, run) == before
+
+    class LimitedModel(ScriptedModel):
+        limits: ModelLimits
+
+    model = LimitedModel([compaction_turn()])
+    model.limits = limits
+    if expected_output is None:
+        with pytest.raises(ContextPressureError, match="provider context limit"):
+            await manager.prepare(session, run, (), model=model, instructions="")
+        assert model.contexts == [] and manager.build(session, run) == before
+    else:
+        result = await manager.prepare(session, run, (), model=model, instructions="")
+        (request,) = model.contexts
+        assert estimate_model_context(request, (), manager.estimator) > 65_536
+        assert request.max_tokens == expected_output
+        assert estimate_model_context(result, (), manager.estimator) <= 57_344
 
 
 @run_async

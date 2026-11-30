@@ -2,10 +2,12 @@
 
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 from contextlib import suppress
 from dataclasses import asdict
 from pathlib import Path
@@ -16,6 +18,49 @@ from keyline_agent.runtime.state import ToolResult
 from keyline_agent.tools import create_default_registry
 
 _MAX_OUTPUT = 4 * 1024 * 1024
+
+
+def stage_python_environment(source: Path, baseline: Path, workspace: Path, output: Path) -> None:
+    """Reuse preinstalled extension files inside packages in the pinned checkout."""
+    tracked = subprocess.check_output(
+        ["/usr/bin/git", f"--git-dir={baseline}", "ls-tree", "-r", "-z", "--name-only", "HEAD"]
+    )
+    packages = {
+        path.parent for name in tracked.split(b"\0") if name
+        if (path := Path(os.fsdecode(name))).name == "__init__.py"
+    }
+    ignored = subprocess.check_output(
+        ["/usr/bin/git", "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+         "--", "*.so", "*/_version.py"],
+        cwd=source,
+    )
+    with tarfile.open(output, "w") as archive:
+        for name in ignored.split(b"\0"):
+            path = Path(os.fsdecode(name))
+            original = source / path
+            if (
+                path.parent in packages
+                and original.resolve() == original
+                and original.is_file()
+            ):
+                archive.add(original, arcname=str(path), recursive=False)
+
+    # Editable installs and namespace packages may embed the image checkout's absolute path.
+    original_path = re.compile(
+        rb"(?<![\w./-])" + re.escape(os.fsencode(source)) + rb"(?=[/'\"\s]|$)"
+    )
+    site_packages = Path("/opt/miniconda3/envs/testbed/lib").glob("python*/site-packages/*")
+    for config in site_packages:
+        if (
+            config.suffix not in {".pth", ".egg-link"}
+            or config.is_symlink()
+            or not config.is_file()
+        ):
+            continue
+        original = config.read_bytes()
+        relocated = original_path.sub(os.fsencode(workspace), original)
+        if relocated != original:
+            config.write_bytes(relocated)
 
 
 def run_command(argv: list[str], timeout: float) -> ToolResult:
@@ -52,7 +97,7 @@ def run_command(argv: list[str], timeout: float) -> ToolResult:
 
 
 def export_patch(workspace: Path, baseline: Path, base_commit: str) -> bytes:
-    # Use the prepared Git metadata, independent of changes to /testbed/.git.
+    # Use the prepared Git metadata, independent of changes to the checkout's .git.
     with TemporaryDirectory() as directory:
         git_dir = Path(directory) / "baseline.git"
         shutil.copytree(baseline, git_dir)
@@ -90,6 +135,10 @@ if __name__ == "__main__":
     # The ordinary workspace tools use the same standard-library code in both environments.
     if sys.argv[1] == "patch":
         sys.stdout.buffer.write(export_patch(Path.cwd(), Path(sys.argv[2]), sys.argv[3]))
+    elif sys.argv[1] == "stage-python-environment":
+        stage_python_environment(
+            Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), Path(sys.argv[5]),
+        )
     elif sys.argv[1] == "command":
         print(json.dumps(asdict(run_command(sys.argv[3:], float(sys.argv[2])))))
     else:

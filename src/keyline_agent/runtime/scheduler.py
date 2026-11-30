@@ -8,7 +8,13 @@ from contextlib import asynccontextmanager, contextmanager
 from typing import TypeVar
 from weakref import WeakKeyDictionary
 
-from keyline_agent.models.base import ModelAdapter, ToolDefinition, close_model
+from keyline_agent.models.base import (
+    ModelAdapter,
+    ModelLimits,
+    ToolDefinition,
+    close_model,
+    model_limits,
+)
 from keyline_agent.models.protocol import ModelContext, ModelTurn
 from keyline_agent.runtime.errors import AgentLoopError, UserCancelledError
 from keyline_agent.runtime.progress import run_identity
@@ -170,6 +176,10 @@ class _ScheduledModel:
     def __init__(self, delegate: ModelAdapter, scheduler: CooperativeScheduler) -> None:
         self.delegate = delegate
         self.scheduler = scheduler
+
+    @property
+    def limits(self) -> ModelLimits | None:
+        return model_limits(self.delegate)
 
     async def aclose(self) -> None:
         await close_model(self.delegate)

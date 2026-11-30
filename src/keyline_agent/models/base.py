@@ -33,6 +33,19 @@ class ModelAdapter(Protocol):
         ...
 
 
+@dataclass(slots=True, frozen=True)
+class ModelLimits:
+    """Provider limits for a single request, including input and output."""
+
+    context_window_tokens: int
+    max_output_tokens: int
+
+
+def model_limits(model: ModelAdapter) -> ModelLimits | None:
+    limits = getattr(model, "limits", None)
+    return limits if isinstance(limits, ModelLimits) else None
+
+
 async def close_model(model: ModelAdapter) -> None:
     """Release an adapter's optional process-local network resources."""
     close = getattr(model, "aclose", None)

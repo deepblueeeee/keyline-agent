@@ -18,7 +18,7 @@ from keyline_agent.context.budget import ContextBudgetPolicy, estimate_model_con
 from keyline_agent.context.compaction import COMPACTION_PROMPT, CompactionResult
 from keyline_agent.context.errors import ContextPressureError
 from keyline_agent.context.manager import AgentContextManager
-from keyline_agent.models.base import ModelAdapter, ToolDefinition
+from keyline_agent.models.base import ModelAdapter, ModelLimits, ToolDefinition, model_limits
 from keyline_agent.models.errors import ModelProviderError
 from keyline_agent.models.protocol import ModelContext, ModelTurn
 from keyline_agent.runtime.progress import current_run
@@ -64,6 +64,10 @@ class BudgetedModel:
         self.compaction_record: dict[str, Any] | None = None
         self.observe_compaction = False
 
+    @property
+    def limits(self) -> ModelLimits | None:
+        return model_limits(self.model)
+
     def write(self, record: dict[str, Any]) -> None:
         with self.ledger.open("a", encoding="utf-8") as stream:
             stream.write(json.dumps(record) + "\n")
@@ -86,6 +90,7 @@ class BudgetedModel:
                     "format": COMPACTION_FORMAT,
                     "input": json.loads(context.messages[0].content[0]["text"]),
                     "output": None,
+                    "max_tokens": context.max_tokens,
                 }
             turn = await self.model.complete(context, tools)
             record["stop_reason"] = turn.stop_reason

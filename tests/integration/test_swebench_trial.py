@@ -26,6 +26,7 @@ from evals.tasks import load_tasks  # noqa: E402
 from keyline_agent.artifacts import store_text_artifact  # noqa: E402
 from keyline_agent.context.budget import ContextBudgetPolicy  # noqa: E402
 from keyline_agent.memory.workspace import append_memory, read_memory  # noqa: E402
+from keyline_agent.models.base import ModelLimits  # noqa: E402
 from keyline_agent.models.errors import ModelProviderError  # noqa: E402
 from keyline_agent.models.protocol import (  # noqa: E402
     ModelContext,
@@ -340,6 +341,10 @@ def test_trial_records_committed_compaction_and_uses_fresh_state(
         "type": "tool_use", "id": discarded.id, "name": discarded.name,
         "input": discarded.arguments,
     },), (discarded,), "max_tokens", ModelUsage(55, 25, 0, 5))
+
+    class LimitedModel(ScriptedModel):
+        limits = ModelLimits(1_048_576, 16_000)
+
     for number in (1, 2):
         trial = tmp_path / f"trial-{number}"
         trial.mkdir()
@@ -348,7 +353,7 @@ def test_trial_records_committed_compaction_and_uses_fresh_state(
             truncated_compaction, replace(proposal, usage=ModelUsage(260, 65, 0, 1)),
             truncated_turn, done,
         ]
-        model = ScriptedModel(turns)
+        model = LimitedModel(turns)
         stats = asyncio.run(swebench_run.run_agent(
             workspace, "Recorded investigation " * 180, "scripted", model, trial, BUDGET,
         ))
@@ -368,12 +373,14 @@ def test_trial_records_committed_compaction_and_uses_fresh_state(
             )
             assert cut_compaction["compaction"]["outcome"] == "truncated"
             assert cut_compaction["compaction"]["output"] is None
+            assert cut_compaction["compaction"]["max_tokens"] == 16_000
             assert "after_input_estimate" not in cut_compaction["compaction"]
             assert cut_agent["stop_reason"] == "max_tokens"
             assert "tool_decision" not in cut_agent
         assert [compaction["purpose"], agent["purpose"]] == ["compaction", "agent"]
         event = compaction["compaction"]
         assert event["format"] == COMPACTION_FORMAT and event["outcome"] == "committed"
+        assert event["max_tokens"] == 16_000
         assert event["before_input_estimate"] > event["after_input_estimate"] > 0
         store = SQLiteStateStore(trial / "state.db")
         run = store.load_run(stats["run_id"])
@@ -437,6 +444,46 @@ def test_unsafe_container_is_removed_before_any_tool_executes() -> None:
 @pytest.mark.skipif(
     os.environ.get("KEYLINE_EVAL_DOCKER_TEST") != "1", reason="requires Docker image"
 )
+def test_matplotlib_checkout_preserves_preinstalled_environment() -> None:
+    instance_id = "matplotlib__matplotlib-20826"
+    dataset = Path(__file__).resolve().parents[2] / "evals/datasets/verified90/tasks.toml"
+    task = next(task for task in load_tasks(dataset) if task.instance_id == instance_id)
+    (instance,) = load_swebench_dataset(dataset_snapshot(task), "test", [instance_id])
+    spec = make_test_spec(instance, namespace="swebench", instance_image_tag=task.image_tag)
+    with (
+        closing(docker.from_env(timeout=120)) as client,
+        closing(DockerWorkspace(client, instance["base_commit"], image=spec.instance_image_key))
+        as workspace,
+    ):
+        workspace.prepare()
+        assert workspace.export_patch() == ""
+        workspace._checked((
+            "test", "-f", "/testbed/build/freetype-2.6.1/ChangeLog.23",
+        ), root=True)
+        result = workspace.execute(workspace.path, {
+            "argv": ["python", "-c", """
+import os
+from pathlib import Path
+import matplotlib
+import matplotlib._path
+
+assert os.geteuid() != 0
+assert not os.access('/testbed', os.X_OK)
+assert Path.cwd() in Path(matplotlib.__file__).parents
+assert Path.cwd() in Path(matplotlib._path.__file__).parents
+"""],
+        })
+        assert result.ok, result.stderr
+        assert result.stderr == ""
+        assert workspace.execute_file(
+            "write_file", workspace.path, {"path": "checkout-marker.txt", "content": "change\n"},
+        ).ok
+        assert "+++ b/checkout-marker.txt" in workspace.export_patch()
+
+
+@pytest.mark.skipif(
+    os.environ.get("KEYLINE_EVAL_DOCKER_TEST") != "1", reason="requires Docker image"
+)
 def test_runtime_and_docker_share_checkout_and_export_patch(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -446,7 +493,7 @@ def test_runtime_and_docker_share_checkout_and_export_patch(
     monkeypatch.setenv("KEYLINE_HOME", str(tmp_path))
     command = """import errno, os, socket, subprocess, sympy
 from pathlib import Path
-assert sympy.__file__.startswith('/testbed/')
+assert Path(sympy.__file__).is_relative_to(Path.cwd())
 credentials = ('DEEPSEEK_API_KEY', 'DOCKER_HOST', 'HTTP_PROXY', 'HTTPS_PROXY')
 assert not any(x in os.environ for x in credentials)
 assert os.geteuid() != 0
@@ -463,10 +510,11 @@ Path('/tmp/task1b-marker').write_text('container-local state')
 """
     calls = (
         ToolCall(
-            "write", "write_file", {"path": "/testbed/task1b-check.txt", "content": "file tool\n"}
+            "write", "write_file",
+            {"path": str(DockerWorkspace.path / "task1b-check.txt"), "content": "file tool\n"},
         ),
         ToolCall("shell", "run_shell", {"argv": ["python", "-c", command]}),
-        ToolCall("read", "read_file", {"path": "/testbed/task1b-check.txt"}),
+        ToolCall("read", "read_file", {"path": str(DockerWorkspace.path / "task1b-check.txt")}),
     )
     turns = [
         ModelTurn(
@@ -542,7 +590,7 @@ Path('/tmp/task1b-marker').write_text('container-local state')
             store = SQLiteStateStore(fork_db)
             run = store.load_run(stats["run_id"])
             session = store.load_session(run.session_id)
-            assert session.workspace == Path("/testbed") == workspace.path
+            assert session.workspace == workspace.path
             resume_paused_run(session, run, max_steps=4, store=store)
             with closing(DockerWorkspace(
                 client, task["base_commit"], image=spec.instance_image_key

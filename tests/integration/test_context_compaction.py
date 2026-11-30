@@ -58,8 +58,7 @@ async def test_truncated_compaction_preserves_context_and_can_resume(
         agent_spec=agent, emit=diagnostics.append,
     )
     initial, retry, *ordinary = model.contexts
-    assert initial.max_tokens is not None and 0 < initial.max_tokens <= 9000
-    assert retry.max_tokens is not None and 0 < retry.max_tokens <= initial.max_tokens
+    assert initial.max_tokens == retry.max_tokens == 32_768
     assert initial.system_prompt == retry.system_prompt
     assert initial.messages == retry.messages[:-1]
     assert "proposal was truncated" in retry.messages[-1].content[0]["text"]
@@ -67,6 +66,7 @@ async def test_truncated_compaction_preserves_context_and_can_resume(
     saved = store.load_context_checkpoint(run.context_scope_id)
     assert saved is not None and saved.compaction is None
     assert history(store, session)[0].content[0]["text"] == goal
+    assert all("interrupted" not in str(message.content) for message in history(store, session))
 
     if fits_without_compaction:
         assert run.status is RunStatus.COMPLETED and run.model_turns == 1

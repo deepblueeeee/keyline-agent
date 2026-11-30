@@ -24,11 +24,7 @@ from keyline_agent.context.compaction import (
     split_history,
     validate_tool_rounds,
 )
-from keyline_agent.context.errors import (
-    CompactionOutputTruncated,
-    ContextPressureError,
-    ContextStateError,
-)
+from keyline_agent.context.errors import CompactionPaused, ContextPressureError, ContextStateError
 from keyline_agent.context.projection import project_message
 from keyline_agent.context.render import render_context, render_history
 from keyline_agent.context.state import (
@@ -37,7 +33,7 @@ from keyline_agent.context.state import (
     SequencedMessage,
     text_message,
 )
-from keyline_agent.models.base import ModelAdapter, ToolDefinition
+from keyline_agent.models.base import ModelAdapter, ToolDefinition, model_limits
 from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn
 from keyline_agent.runtime.state import ContextScope, Run, SecretHandleStatus, Session
 
@@ -160,18 +156,22 @@ class AgentContextManager:
             self.policy.compaction_summary_tokens,
         )
         estimate_before = estimate_model_context(context, tools, self.estimator)
-        estimate_margin = max(0, pressure - estimate_before)
+        limits = model_limits(model)
+        output_budget = self.policy.compaction_output_tokens
+        if limits is not None:
+            output_budget = min(output_budget, limits.max_output_tokens)
+        request = replace(request, max_tokens=output_budget)
         for attempt in range(COMPACTION_ATTEMPTS):
-            headroom = (
-                self.policy.context_window_tokens - estimate_margin
-                - estimate_model_context(request, (), self.estimator)
-            )
-            if headroom <= 0:
-                if not attempt:
-                    raise ContextPressureError("Compaction input exceeds the hard context limit")
+            if (
+                limits is not None
+                and estimate_model_context(request, (), self.estimator) + output_budget
+                > limits.context_window_tokens
+            ):
+                if attempt == 0:
+                    raise CompactionPaused(
+                        "Compaction input exceeds the provider context limit with output reserved"
+                    )
                 break
-            max_tokens = min(self.policy.compaction_output_tokens, headroom)
-            request = replace(request, max_tokens=max_tokens)
             turn = await model.complete(request, ())
             if turn.stop_reason != "max_tokens":
                 break
@@ -185,9 +185,12 @@ class AgentContextManager:
                 if emit is not None:
                     emit("Compaction retries exhausted. Continuing with the existing context.")
                 return context
-            raise CompactionOutputTruncated("Compaction output truncated after retries")
+            raise CompactionPaused("Compaction output truncated after retries")
 
-        result = CompactionResult.from_turn(turn)
+        try:
+            result = CompactionResult.from_turn(turn)
+        except ContextPressureError as exc:
+            raise CompactionPaused(str(exc)) from exc
         handoff = result.handoff
         if secret_state is not None:
             handoff = replace(handoff, current_state=handoff.current_state + secret_state)
@@ -201,9 +204,9 @@ class AgentContextManager:
             candidate = replace(context, messages=deepcopy(visible))
             estimate_after = estimate_model_context(candidate, tools, self.estimator)
             if estimate_after > hard_limit:
-                raise ContextPressureError("Compacted context exceeds the hard context limit")
+                raise CompactionPaused("Compacted context exceeds the hard context limit")
             if estimate_after >= min(pressure, estimate_before):
-                raise ContextPressureError("Compaction did not reduce context usage")
+                raise CompactionPaused("Compaction did not reduce context usage")
             return candidate
 
         memory = await load_memory() if load_memory is not None else None
@@ -223,7 +226,7 @@ class AgentContextManager:
             compaction.working_memory + "\n" + compaction.handoff.render()
         )
         if summary_tokens > self.policy.compaction_summary_tokens:
-            raise ContextPressureError("Compaction summary exceeds its retained token limit")
+            raise CompactionPaused("Compaction summary exceeds its retained token limit")
 
         if save_checkpoint is not None:
             checkpoint = replace(

@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from keyline_agent.context import ContextBudgetPolicy, ContextPressureError
-from keyline_agent.context.errors import CompactionOutputTruncated
+from keyline_agent.context.errors import CompactionPaused
 from keyline_agent.context.manager import ActiveContextManagers, AgentContextManager
 from keyline_agent.context.state import ContextCheckpoint
 from keyline_agent.errors import KeylineError
@@ -547,7 +547,7 @@ async def _run_turns(
                 raise ModelProtocolError(
                     "Model stopped without tool calls or a non-empty final end_turn response"
                 )
-        except CompactionOutputTruncated as exc:
+        except CompactionPaused as exc:
             run.error = str(exc)
             run.transition(RunStatus.PAUSED)
             _checkpoint(session, run, store, context_manager, pending_messages)
