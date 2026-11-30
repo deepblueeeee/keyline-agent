@@ -27,7 +27,7 @@ Trial's budget. Each invocation creates a new UUID directory under
 list with dataset revisions and image digests, Trial count and budget.
 
 Each Trial uses one container with no external network access or host mounts.
-File tools and commands share `/testbed`, which starts with the pinned base
+File tools and commands share `/keyline-workspace`, which starts with the pinned base
 commit and no Git remote. Files and installed environments in the container,
 including `/tmp`, persist across commands. Each command starts a separate
 process. The runner exports `candidate.patch` before removing the container
@@ -39,12 +39,33 @@ output is returned with a timeout message. Prefer invoking test runners directly
 with `run_tests`. Direct `bash` and `sh` invocations in `run_tests` use Bash with
 `pipefail` so a successful output filter cannot hide a failed test pipeline.
 
-When a Trial pauses at the model-turn limit, `result.json` also records the
+When a Trial pauses, `result.json` also records the
 Docker image ID in `workspace_checkpoint`. A Budget Extension can copy the
 Trial's state and artifacts, call `DockerWorkspace.prepare(checkpoint=...)`
 with that ID on the same Docker host, and use `agent_setup` to resume the saved
 Run with the same tool bindings. The checkpoint preserves files and installed
 environments. Retain the Docker image while planning to extend that Trial.
+
+### Verified90 and regression
+
+Use [tasks.toml](datasets/verified90/tasks.toml) with `--suite capability` for
+all 90 tasks. The [regression list](datasets/verified90/regression.txt) selects
+the 64 tasks the old Verified90 baseline resolved. Run that fixed subset with
+the same runner and dataset.
+
+```sh
+export DEEPSEEK_MODEL=deepseek-flash
+dataset=evals/datasets/verified90
+awk 'NF && $1 !~ /^#/ {print "--instance-id", $1}' "$dataset/regression.txt" |
+  xargs uv run --project evals --locked python -m evals.swebench_run --live \
+    --dataset "$dataset/tasks.toml" --trials 1 --max-steps 150 --max-requests 192 \
+    --agent-seconds 1800 --output-dir .keyline-agent/evals
+```
+
+For a like-for-like comparison with the published run, set
+`context_window_tokens=65_536` in the runner's
+[`ContextBudgetPolicy`](swebench_run.py). Use the batch summary's resolved count
+over resolved plus unresolved for retention, and report unscored tasks separately.
 
 ### Verified80 historical artifacts
 
