@@ -49,7 +49,7 @@ def _setup(tmp_path: Path, parent_turns: list[ModelTurn], child_turns: list[Mode
         "explorer",
         "scripted",
         "Explore only.",
-        allowed_tools={"read_file", "wait_for_text"},
+        allowed_tools={"read_file", "ask_user"},
     )
     parent_model = ScriptedModel(parent_turns)
     child_model = ScriptedModel(child_turns)
@@ -163,7 +163,7 @@ async def test_batch_creates_all_children_before_running_and_joins_once(
     delegation.agent_specs["reviewer"] = reviewer_spec
     explorer_model = ScriptedModel(
         [
-            _tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which file?"})),
+            _tool_turn(ToolCall("ask", "ask_user", {"prompt": "Which file?"})),
             _final("Exploration done"),
         ]
     )
@@ -300,7 +300,7 @@ async def test_waiting_child_hands_off_and_resumes_parent_after_restart(tmp_path
             ),
         ],
         [
-            _tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which module?"})),
+            _tool_turn(ToolCall("ask", "ask_user", {"prompt": "Which module?"})),
             _final("Found module A"),
         ],
     )
@@ -780,7 +780,7 @@ async def test_committed_child_result_resumes_without_duplicate_after_interrupti
             ),
         ],
         [
-            _tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which module?"})),
+            _tool_turn(ToolCall("ask", "ask_user", {"prompt": "Which module?"})),
             _final("Found answer"),
         ],
     )
@@ -1021,7 +1021,7 @@ async def test_child_cleanup_failure_keeps_outcome_and_sibling_progress(
                 if outcome == "failed":
                     raise ModelProviderError("Model failed")
                 if outcome == "waiting":
-                    return _tool_turn(ToolCall("wait", "wait_for_text", {"prompt": "Question"}))
+                    return _tool_turn(ToolCall("wait", "ask_user", {"prompt": "Question"}))
                 return _final("first result")
             await asyncio.wait_for(closed.wait(), 1)
             return _final("second result")

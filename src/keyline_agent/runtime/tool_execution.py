@@ -12,7 +12,7 @@ from keyline_agent.inputs.cancellation import cancellation_scope, check_cancelle
 from keyline_agent.models.protocol import ToolCall
 from keyline_agent.runtime.errors import AgentLoopError, ToolOutcomeUnknownError
 from keyline_agent.runtime.persistence import RunStore
-from keyline_agent.runtime.progress import emit_wait
+from keyline_agent.runtime.progress import emit_detail
 from keyline_agent.runtime.scheduler import CooperativeScheduler, run_blocking
 from keyline_agent.runtime.state import (
     ReplayPolicy,
@@ -106,7 +106,7 @@ async def execute_tool_call(
                   if call.name == "run_command_with_secret" else None)
     original_workspace = session.workspace if tree is not None else None
     with cancellation_scope(cancellation), worktree_process_scope(original_workspace):
-        emit(f"Preparing tool: {call.name}")
+        emit_detail(emit, f"Preparing tool: {call.name}")
         preparation: ToolPreparation
         if call.name in WORKTREE_TOOL_NAMES:
             def operation() -> ToolResult:
@@ -136,14 +136,19 @@ async def execute_tool_call(
         if isinstance(prepared, ToolResult):
             tool.transition(ToolRunStatus.RUNNING)
             return _save_result(session, run, tool, prepared, store)
-        emit_wait(emit, f"Waiting for tool slot: {call.name}", "tool_slot")
+        emit_detail(emit, f"Acquiring tool slot: {call.name}")
         async with scheduler.tool_slot():
             check_cancelled()
             if tree is not None:
                 await run_blocking(lambda: worktrees.validate(tree))
             tool.transition(ToolRunStatus.RUNNING)
             store.checkpoint_run(session, run)
-            emit(f"Running tool: {call.name}")
+            summary = {
+                "run_tests": "• Running tests…",
+                "run_shell": "• Running command…",
+                "run_command_with_secret": "• Running Secret command…",
+            }.get(call.name)
+            emit_detail(emit, f"Running tool: {call.name}", summary=summary)
 
             async def execute() -> ToolResult | BaseException:
                 try:

@@ -1,4 +1,4 @@
-"""Model-facing Secret dependency request and its safe metadata."""
+"""Request a credential from the user through private input."""
 
 from __future__ import annotations
 
@@ -16,12 +16,12 @@ SECRET_ENVIRONMENT_VARIABLES = frozenset(
     {"TEST_API_KEY", "TEST_ACCESS_TOKEN", "TEST_PASSWORD"}
 )
 
-SECRET_WAIT_TOOL = ToolDefinition(
-    name="wait_for_secret",
+REQUEST_SECRET_TOOL = ToolDefinition(
+    name="request_secret",
     description=(
-        "Request a credential through Keyline's out-of-band, no-echo Secret channel. "
-        "Use only when run_command_with_secret needs one of the supported environment variables. "
-        "It may be combined only with other wait requests."
+        "Ask the user to enter a credential privately for run_command_with_secret. "
+        "Choose the supported environment variable the command needs. You will receive "
+        "an opaque handle to pass to the command, and the credential itself stays private."
     ),
     input_schema={
         "type": "object",
@@ -29,12 +29,12 @@ SECRET_WAIT_TOOL = ToolDefinition(
             "prompt": {
                 "type": "string",
                 "minLength": 1,
-                "description": "The concise Secret request shown only by the CLI.",
+                "description": "Tell the user which credential to enter through private input.",
             },
             "purpose": {
                 "type": "string",
                 "minLength": 1,
-                "description": "A non-sensitive explanation of why the test needs it.",
+                "description": "Explain why the command needs the credential without exposing it.",
             },
             "environment_variable": {
                 "type": "string",

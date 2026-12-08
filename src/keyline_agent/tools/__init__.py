@@ -3,15 +3,15 @@
 from pathlib import Path
 
 from keyline_agent.models.base import ToolDefinition
+from keyline_agent.tools.ask_user import ASK_USER_TOOL, prepare_text_dependency
 from keyline_agent.tools.delegate import DELEGATE_TOOL
 from keyline_agent.tools.files import file_tool_bindings
 from keyline_agent.tools.memory import memory_tool_bindings
 from keyline_agent.tools.plan import PLAN_TOOL, handle_plan
 from keyline_agent.tools.registry import ToolRegistry
+from keyline_agent.tools.request_secret import REQUEST_SECRET_TOOL, prepare_secret_dependency
 from keyline_agent.tools.secret_command import SECRET_COMMAND_TOOL
-from keyline_agent.tools.secret_wait import SECRET_WAIT_TOOL, prepare_secret_dependency
 from keyline_agent.tools.shell import ApprovalCallback, AsyncApprovalCallback, process_tool_bindings
-from keyline_agent.tools.text_wait import TEXT_WAIT_TOOL, prepare_text_dependency
 from keyline_agent.tools.worktree import WORKTREE_TOOLS
 
 
@@ -32,7 +32,7 @@ def create_default_registry(
 
 def runtime_tool_definitions() -> tuple[ToolDefinition, ...]:
     """Return tools whose lifecycle is coordinated directly by the runtime."""
-    return (PLAN_TOOL, TEXT_WAIT_TOOL, SECRET_WAIT_TOOL, SECRET_COMMAND_TOOL, DELEGATE_TOOL,
+    return (PLAN_TOOL, ASK_USER_TOOL, REQUEST_SECRET_TOOL, SECRET_COMMAND_TOOL, DELEGATE_TOOL,
             *WORKTREE_TOOLS)
 
 
@@ -40,9 +40,9 @@ __all__ = [
     "ApprovalCallback",
     "DELEGATE_TOOL",
     "PLAN_TOOL",
-    "SECRET_WAIT_TOOL",
+    "REQUEST_SECRET_TOOL",
     "SECRET_COMMAND_TOOL",
-    "TEXT_WAIT_TOOL",
+    "ASK_USER_TOOL",
     "ToolRegistry",
     "create_default_registry",
     "handle_plan",

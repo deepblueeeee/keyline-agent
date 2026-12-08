@@ -120,7 +120,7 @@ def demo_agent_spec(allowed_tools: Iterable[str]) -> AgentSpec:
 
 def child_agent_specs(model_name: str, budget: ContextBudgetPolicy) -> tuple[AgentSpec, ...]:
     """Configured, non-persisted child profiles available to the main agent."""
-    read_tools = frozenset({"read_file", "search_files", "wait_for_text", "read_memory"})
+    read_tools = frozenset({"read_file", "search_files", "ask_user", "read_memory"})
     return (
         AgentSpec(
             "explorer",
@@ -142,7 +142,7 @@ def child_agent_specs(model_name: str, budget: ContextBudgetPolicy) -> tuple[Age
             _IMPLEMENTER_INSTRUCTIONS,
             allowed_tools=read_tools | {
                 "list_files", "edit_file", "write_file", "run_shell", "run_tests",
-                "wait_for_secret", "run_command_with_secret",
+                "request_secret", "run_command_with_secret",
             },
             default_budget=budget,
         ),

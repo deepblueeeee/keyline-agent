@@ -19,7 +19,7 @@ from keyline_agent.runtime.state import (
     Run,
     Session,
 )
-from keyline_agent.tools import TEXT_WAIT_TOOL
+from keyline_agent.tools import ASK_USER_TOOL
 from tests.history_support import ingest, run_async, working_directory
 
 
@@ -55,7 +55,7 @@ def test_build_preserves_state_and_includes_complete_context(tmp_path: Path) -> 
     assert context.system_prompt.startswith("Harness protocol\n")
     assert "\n\nAgent instructions\n(none)\n\nWorkspace\n" in context.system_prompt
     assert run.run_id not in context.system_prompt
-    assert "wait_for_text" not in context.system_prompt
+    assert "ask_user" not in context.system_prompt
     assert "read_file" not in context.system_prompt
     assert messages == original_messages
     assert run.plan == original_plan
@@ -83,14 +83,14 @@ async def test_tool_protocol_notes_follow_visible_tools_and_agent_instructions(
     context = await manager.prepare(
         session,
         run,
-        (TEXT_WAIT_TOOL,),
+        (ASK_USER_TOOL,),
         model=model,
         instructions="Review the patch for regressions.",
     )
 
     assert "Agent instructions\nReview the patch for regressions." in context.system_prompt
-    assert "wait_for_text" in context.system_prompt
-    assert "wait_for_secret" not in context.system_prompt
+    assert "ask_user" in context.system_prompt
+    assert "request_secret" not in context.system_prompt
     assert "read_file" not in context.system_prompt
     assert "update_plan" not in context.system_prompt
 
@@ -113,10 +113,10 @@ async def test_tool_protocol_notes_follow_visible_tools_and_agent_instructions(
     )
     assert "Explore the repository structure." in other.system_prompt
     assert "Review the patch" not in other.system_prompt
-    assert "wait_for_text" not in other.system_prompt
+    assert "ask_user" not in other.system_prompt
     assert model.contexts == []
     assert manager.build(
-        session, run, (TEXT_WAIT_TOOL,),
+        session, run, (ASK_USER_TOOL,),
         instructions="Review the patch for regressions.",
     ) == context
 

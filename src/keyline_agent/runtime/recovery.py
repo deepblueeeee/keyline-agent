@@ -24,7 +24,7 @@ from keyline_agent.runtime.persistence import RunStore
 from keyline_agent.runtime.scheduler import CooperativeScheduler
 from keyline_agent.runtime.secret_dependencies import request_pending_tool_secrets
 from keyline_agent.runtime.state import Run, RunStatus, Session
-from keyline_agent.tools import DELEGATE_TOOL, SECRET_WAIT_TOOL, TEXT_WAIT_TOOL
+from keyline_agent.tools import ASK_USER_TOOL, DELEGATE_TOOL, REQUEST_SECRET_TOOL
 from keyline_agent.tools.registry import ToolRegistry
 from keyline_agent.tools.secret_command import SecretCommandRunner
 
@@ -97,7 +97,7 @@ async def resume_run(
                     raise AgentLoopError("Stored tool call is invalid")
                 calls.append(ToolCall(call_id, name, arguments))
             if not calls or any(
-                call.name in {TEXT_WAIT_TOOL.name, SECRET_WAIT_TOOL.name, DELEGATE_TOOL.name}
+                call.name in {ASK_USER_TOOL.name, REQUEST_SECRET_TOOL.name, DELEGATE_TOOL.name}
                 for call in calls
             ):
                 raise AgentLoopError("Running run has no resumable workspace tool turn")

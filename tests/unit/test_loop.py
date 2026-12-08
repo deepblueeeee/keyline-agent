@@ -455,14 +455,14 @@ async def test_text_dependency_closes_tool_call_before_continuation(tmp_path: Pa
             {
                 "type": "tool_use",
                 "id": "ask-color",
-                "name": "wait_for_text",
+                "name": "ask_user",
                 "input": {"prompt": "Which color should the button use?"},
             },
         ),
         tool_calls=(
             ToolCall(
                 "ask-color",
-                "wait_for_text",
+                "ask_user",
                 {"prompt": "Which color should the button use?"},
             ),
         ),
@@ -489,7 +489,7 @@ async def test_text_dependency_closes_tool_call_before_continuation(tmp_path: Pa
     assert immediate_result["is_error"] is False
     assert "Waiting for user input" in immediate_result["content"]
     assert run.dependencies[0].dependency_id not in immediate_result["content"]
-    wait_tool = next(tool for tool in first_model.tool_sets[0] if tool.name == "wait_for_text")
+    wait_tool = next(tool for tool in first_model.tool_sets[0] if tool.name == "ask_user")
     assert wait_tool.input_schema["required"] == ["prompt"]
     assert "API keys" in wait_tool.description
 
@@ -536,17 +536,17 @@ async def test_multiple_waits_resume_only_after_every_dependency_is_resolved(
     tmp_path: Path,
 ) -> None:
     calls = (
-        ToolCall("ask-color", "wait_for_text", {"prompt": "Which color?"}),
+        ToolCall("ask-color", "ask_user", {"prompt": "Which color?"}),
         ToolCall(
             "ask-key",
-            "wait_for_secret",
+            "request_secret",
             {
                 "prompt": "Integration key?",
                 "purpose": "run a local test",
                 "environment_variable": "TEST_API_KEY",
             },
         ),
-        ToolCall("ask-size", "wait_for_text", {"prompt": "Which size?"}),
+        ToolCall("ask-size", "ask_user", {"prompt": "Which size?"}),
     )
     session, run, store = _session_run(tmp_path)
     secret_store = EphemeralSecretStore()
@@ -649,8 +649,8 @@ async def test_invalid_wait_rejects_entire_wait_batch(tmp_path: Path) -> None:
     model = ScriptedModel(
         [
             tool_turn(
-                ToolCall("valid", "wait_for_text", {"prompt": "Which color?"}),
-                ToolCall("invalid", "wait_for_text", {"prompt": "  "}),
+                ToolCall("valid", "ask_user", {"prompt": "Which color?"}),
+                ToolCall("invalid", "ask_user", {"prompt": "  "}),
             ),
             final_turn("recovered"),
         ]
@@ -680,7 +680,7 @@ async def test_wait_and_resolution_are_checkpointed_before_they_are_reported(
 ) -> None:
     session, run, store = _session_run(tmp_path)
     wait_model = ScriptedModel(
-        [tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which color?"}))]
+        [tool_turn(ToolCall("ask", "ask_user", {"prompt": "Which color?"}))]
     )
     waiting = "Waiting for text: Which color?"
     resuming = "Input received; resuming run"
@@ -736,7 +736,7 @@ async def test_checkpoint_failure_is_not_reclassified_as_run_failure(tmp_path: P
     store = _FailingMessageStore(tmp_path / "checkpoint-failure.db")
     store.create_session(session)
     model = ScriptedModel(
-        [tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which color?"}))]
+        [tool_turn(ToolCall("ask", "ask_user", {"prompt": "Which color?"}))]
     )
 
     with pytest.raises(StorageError, match="checkpoint unavailable"):
@@ -760,7 +760,7 @@ async def test_checkpoint_failure_is_not_reclassified_as_run_failure(tmp_path: P
 async def test_mixed_wait_turn_rejects_every_call_without_side_effect(tmp_path: Path) -> None:
     mixed = tool_turn(
         ToolCall("write", "write_file", {"path": "created.txt", "content": "bad"}),
-        ToolCall("ask", "wait_for_text", {"prompt": "Choose?"}),
+        ToolCall("ask", "ask_user", {"prompt": "Choose?"}),
     )
     model = ScriptedModel([mixed, final_turn("corrected")])
     session, run, store = _session_run(tmp_path)
@@ -786,7 +786,7 @@ async def test_mixed_wait_turn_rejects_every_call_without_side_effect(tmp_path: 
 async def test_model_turn_budget_is_preserved_across_wait(tmp_path: Path) -> None:
     session, run, store = _session_run(tmp_path, max_steps=1)
     model = ScriptedModel(
-        [tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Choose?"}))]
+        [tool_turn(ToolCall("ask", "ask_user", {"prompt": "Choose?"}))]
     )
     await start_run(
         session,

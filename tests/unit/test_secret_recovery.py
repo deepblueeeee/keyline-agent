@@ -29,7 +29,7 @@ from tests.history_support import TEST_AGENT_SPEC, compaction_turn, history, run
 def _secret_wait_turn() -> ModelTurn:
     call = ToolCall(
         "ask-secret",
-        "wait_for_secret",
+        "request_secret",
         {
             "prompt": "Enter the integration key",
             "purpose": "run the integration test",
@@ -131,7 +131,7 @@ async def test_available_secret_is_reissued_after_process_restart(tmp_path: Path
     ])
     agent = replace(
         TEST_AGENT_SPEC,
-        allowed_tools={"wait_for_secret", "run_command_with_secret"},
+        allowed_tools={"request_secret", "run_command_with_secret"},
         default_budget=ContextBudgetPolicy(pressure_trigger_ratio=0, protected_recent_tokens=300),
     )
     await continue_run(

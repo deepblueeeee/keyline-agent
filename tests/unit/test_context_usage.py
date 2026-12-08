@@ -124,11 +124,11 @@ async def test_usage_survives_wait_checkpoint_and_process_recovery(tmp_path: Pat
             {
                 "type": "tool_use",
                 "id": "ask",
-                "name": "wait_for_text",
+                "name": "ask_user",
                 "input": {"prompt": "Which color?"},
             },
         ),
-        (ToolCall("ask", "wait_for_text", {"prompt": "Which color?"}),),
+        (ToolCall("ask", "ask_user", {"prompt": "Which color?"}),),
         "tool_use",
         ModelUsage(10000, 100),
     )

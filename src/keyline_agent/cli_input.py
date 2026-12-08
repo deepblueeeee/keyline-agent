@@ -1,4 +1,4 @@
-"""Serialized, cancellable terminal input while runtime tasks keep advancing."""
+"""Coordinate terminal prompts and background output while runtime tasks advance."""
 
 from __future__ import annotations
 
@@ -22,9 +22,21 @@ _T = TypeVar("_T")
 class TerminalInput:
     """Let exactly one text, Secret, or approval prompt own stdin at a time."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, verbose: bool = False) -> None:
+        self.verbose = verbose
         self._lock = Lock()
         self._readers = asyncio.Lock()
+        self._output_lock = Lock()
+        self._prompt_active = False
+        self._pending_output: list[str] = []
+
+    def write(self, message: str) -> None:
+        """Defer progress until the active prompt has released the terminal."""
+        with self._output_lock:
+            if self._prompt_active:
+                self._pending_output.append(message)
+            else:
+                print(message, flush=True)
 
     @contextmanager
     def slot(self) -> Iterator[None]:
@@ -32,7 +44,16 @@ class TerminalInput:
             check_cancelled()
         try:
             check_cancelled()
-            yield
+            with self._output_lock:
+                self._prompt_active = True
+            try:
+                yield
+            finally:
+                with self._output_lock:
+                    self._prompt_active = False
+                    pending, self._pending_output = self._pending_output, []
+                    if pending:
+                        print("\n".join(pending), flush=True)
         finally:
             self._lock.release()
 

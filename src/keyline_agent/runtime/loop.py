@@ -23,6 +23,7 @@ from keyline_agent.runtime.errors import (
     UserCancelledError,
 )
 from keyline_agent.runtime.persistence import RunStore
+from keyline_agent.runtime.progress import emit_detail, emit_tool_results
 from keyline_agent.runtime.scheduler import CooperativeScheduler, run_blocking
 from keyline_agent.runtime.secret_dependencies import reissue_lost_secret_dependencies
 from keyline_agent.runtime.state import (
@@ -38,10 +39,10 @@ from keyline_agent.runtime.tool_execution import execute_tool_call
 from keyline_agent.runtime.workspaces import bound_worktree
 from keyline_agent.storage.errors import StorageError
 from keyline_agent.tools import (
+    ASK_USER_TOOL,
     DELEGATE_TOOL,
     PLAN_TOOL,
-    SECRET_WAIT_TOOL,
-    TEXT_WAIT_TOOL,
+    REQUEST_SECRET_TOOL,
     handle_plan,
     prepare_secret_dependency,
     prepare_text_dependency,
@@ -275,7 +276,7 @@ def _create_wait_dependencies(
 ) -> tuple[Dependency, ...]:
     prepared: list[tuple[Dependency, SecretHandle | None] | ToolResult] = []
     for call in calls:
-        if call.name == TEXT_WAIT_TOOL.name:
+        if call.name == ASK_USER_TOOL.name:
             text_dependency = prepare_text_dependency(call)
             prepared.append(
                 text_dependency
@@ -291,7 +292,7 @@ def _create_wait_dependencies(
             if isinstance(item, ToolResult)
             else ToolResult(
                 ok=False,
-                stderr="Wait request was not registered because another request was invalid",
+                stderr="Input request was skipped because another input request was invalid",
             )
             for item in prepared
         )
@@ -360,10 +361,12 @@ async def _run_turns(
             return run
         pending_messages: list[ModelMessage] = []
         messages_after_checkpoint: list[str] = []
+        details_after_checkpoint: list[str] = []
+        tool_outcomes: list[tuple[str, bool]] = []
         return_after_checkpoint = False
         try:
             limit = f"/{run.max_steps}" if run.max_steps else ""
-            emit(f"Model turn {run.model_turns + 1}{limit}")
+            emit_detail(emit, f"Model turn {run.model_turns + 1}{limit}")
             context = await _prepare_model_context(
                 session, run, model, definitions, agent_spec.instructions, store,
                 context_manager, workspace, emit,
@@ -411,11 +414,11 @@ async def _run_turns(
 
             if turn.tool_calls:
                 if turn.text:
-                    emit(f"Model: {turn.text}")
+                    emit_detail(emit, f"Model: {turn.text}", summary=turn.text)
                 dependency_calls = tuple(
                     call
                     for call in turn.tool_calls
-                    if call.name in {TEXT_WAIT_TOOL.name, SECRET_WAIT_TOOL.name}
+                    if call.name in {ASK_USER_TOOL.name, REQUEST_SECRET_TOOL.name}
                 )
                 delegate_calls = tuple(
                     call for call in turn.tool_calls if call.name == DELEGATE_TOOL.name
@@ -477,8 +480,8 @@ async def _run_turns(
                     dependency_error = ToolResult(
                         ok=False,
                         stderr=(
-                            "A turn containing wait_for_text or wait_for_secret "
-                            "may contain only wait tool calls"
+                            "Submit ask_user and request_secret calls in a turn of their own, "
+                            "separate from other tools"
                         ),
                     )
                     _append_tool_results(
@@ -488,16 +491,16 @@ async def _run_turns(
                         tuple(dependency_error for _call in turn.tool_calls),
                     )
                     messages_after_checkpoint.append(
-                        "Rejected tool turn: wait requests cannot be mixed with other tools"
+                        "Rejected tool turn: input requests cannot be mixed with other tools"
                     )
                 elif dependency_calls:
                     dependencies = _create_wait_dependencies(
                         run, dependency_calls, pending_messages
                     )
                     if not dependencies:
-                        messages_after_checkpoint.append("Wait requests were not registered")
+                        messages_after_checkpoint.append("Input requests could not be sent")
                     else:
-                        messages_after_checkpoint.extend(
+                        details_after_checkpoint.extend(
                             (
                                 "Waiting for text: "
                                 if dependency.kind is DependencyKind.TEXT
@@ -536,12 +539,10 @@ async def _run_turns(
                                     f"Plan update failed: {result.stderr}"
                                 )
                         else:
-                            outcome = "succeeded" if result.ok else "failed"
-                            messages_after_checkpoint.append(f"Tool {call.name}: {outcome}")
+                            tool_outcomes.append((call.name, result.ok))
             elif turn.stop_reason == "end_turn" and turn.text:
                 run.final_summary = turn.text
                 run.transition(RunStatus.COMPLETED)
-                messages_after_checkpoint.append("Run completed")
                 return_after_checkpoint = True
             else:
                 raise ModelProtocolError(
@@ -572,6 +573,13 @@ async def _run_turns(
         _checkpoint(session, run, store, context_manager, pending_messages)
         for message in messages_after_checkpoint:
             emit(message)
+        emit_tool_results(emit, tool_outcomes)
+        for message in details_after_checkpoint:
+            emit_detail(emit, message)
+        if run.status is RunStatus.COMPLETED:
+            emit_detail(
+                emit, "Run completed", summary="Completed" if run.parent_run_id else None,
+            )
         if return_after_checkpoint:
             return run
 
@@ -636,7 +644,7 @@ async def start_run(
         current_context_manager.bind_scope(run.context_scope_id)
         initialize_run(session, run, request, store=store, agent_spec=agent_spec)
         _sync_context(run, store, current_context_manager)
-        output(f"Run started: {run.run_id}")
+        emit_detail(output, f"Run started: {run.run_id}")
         return await _run_turns(
             session,
             run,
@@ -727,7 +735,7 @@ async def continue_run(
         if run.status is RunStatus.WAITING:
             output(f"Input received; {len(run.open_dependencies())} dependencies remain")
             return run
-        output("Input received; resuming run")
+        emit_detail(output, "Input received; resuming run")
         if recovering_tools:
             from keyline_agent.runtime.recovery import resume_run
 

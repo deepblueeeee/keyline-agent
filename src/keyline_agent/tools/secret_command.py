@@ -12,7 +12,7 @@ from keyline_agent.inputs.cancellation import check_cancelled
 from keyline_agent.models.base import ToolDefinition
 from keyline_agent.runtime.state import Run, SecretHandleStatus, ToolResult
 from keyline_agent.tools.registry import PreparedTool, ToolPreparation
-from keyline_agent.tools.secret_wait import (
+from keyline_agent.tools.request_secret import (
     SECRET_COMMAND_CONSUMER,
     SECRET_ENVIRONMENT_VARIABLES,
 )
@@ -27,8 +27,8 @@ from keyline_agent.tools.shell import (
 SECRET_COMMAND_TOOL = ToolDefinition(
     name=SECRET_COMMAND_CONSUMER,
     description=(
-        "Run an approved command with a previously requested opaque Secret handle. "
-        "The associated environment variable is fixed when the handle is requested."
+        "Run an approved command with the opaque handle returned after request_secret. "
+        "The credential is supplied through the environment variable you requested."
     ),
     input_schema={
         "type": "object",

@@ -45,7 +45,7 @@ def _isolated_user_config(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> No
 
 class _WaitThenFinishModel:
     async def complete(self, context: ModelContext, tools: tuple[Any, ...]) -> ModelTurn:
-        assert any(tool.name == "wait_for_text" for tool in tools)
+        assert any(tool.name == "ask_user" for tool in tools)
         has_answer = any(
             block.get("type") == "text" and "User response:" in block.get("text", "")
             for message in context.messages
@@ -58,7 +58,7 @@ class _WaitThenFinishModel:
             )
         call = ToolCall(
             "ask-color",
-            "wait_for_text",
+            "ask_user",
             {"prompt": "Which button color should be used?"},
         )
         return ModelTurn(
@@ -91,8 +91,8 @@ class _MultipleWaitThenFinishModel:
                 stop_reason="end_turn",
             )
         calls = (
-            ToolCall("ask-color", "wait_for_text", {"prompt": "Which color?"}),
-            ToolCall("ask-size", "wait_for_text", {"prompt": "Which size?"}),
+            ToolCall("ask-color", "ask_user", {"prompt": "Which color?"}),
+            ToolCall("ask-size", "ask_user", {"prompt": "Which size?"}),
         )
         return ModelTurn(
             content=tuple(
@@ -123,7 +123,7 @@ class _DelegateWaitThenFinishModel:
                     content=({"type": "text", "text": "Found module A"},),
                     stop_reason="end_turn",
                 )
-            call = ToolCall("child-wait", "wait_for_text", {"prompt": "Which module?"})
+            call = ToolCall("child-wait", "ask_user", {"prompt": "Which module?"})
         else:
             returned = any(
                 block.get("type") == "tool_result"
@@ -174,7 +174,7 @@ class _SecretFlagshipModel:
 
     async def complete(self, context: ModelContext, tools: tuple[Any, ...]) -> ModelTurn:
         self.contexts.append(context)
-        assert any(tool.name == "wait_for_secret" for tool in tools)
+        assert any(tool.name == "request_secret" for tool in tools)
         assert any(tool.name == "run_command_with_secret" for tool in tools)
         if any(
             block.get("tool_use_id") == "secure-test"
@@ -197,7 +197,7 @@ class _SecretFlagshipModel:
         if continuation is None:
             call = ToolCall(
                 "ask-secret",
-                "wait_for_secret",
+                "request_secret",
                 {
                     "prompt": "Enter the local integration API key",
                     "purpose": "authenticate the local Mock API test",
@@ -240,8 +240,47 @@ def test_demo_runs_without_api_key(monkeypatch, capsys) -> None:  # type: ignore
 
     captured = capsys.readouterr()
     assert exit_code == 0
-    assert "Run completed" in captured.out
+    assert "Running tests" in captured.out
+    assert "Tests passed" in captured.out
+    assert "Run completed" not in captured.out
     assert "verified the fixture tests pass" in captured.out
+
+
+@pytest.mark.parametrize("verbose", [False, True])
+def test_cli_keeps_multiline_answers_and_groups_tool_progress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    verbose: bool,
+) -> None:
+    names = ("a.txt", "b.txt")
+    for name in names:
+        (tmp_path / name).write_text(name, encoding="utf-8")
+    response = "找到两个文件。\n\n```text\nworkspace/\n├── a.txt\n└── b.txt\n```"
+    model = ScriptedModel([
+        cli._tool_turn(*(ToolCall(name, "read_file", {"path": name}) for name in names)),
+        _finish(response),
+    ])
+    home = tmp_path / "state"
+    monkeypatch.setenv("KEYLINE_HOME", str(home))
+    monkeypatch.setattr(cli, "_create_real_model", lambda _: model)
+    monkeypatch.setattr(sys, "stdin", _TTY(False))
+    args = ["run", str(tmp_path), "List files"]
+    if verbose:
+        args.append("--verbose")
+    assert cli.main(args) == 0
+    output = capsys.readouterr().out
+    assert output.endswith(f"\n{response}\n")
+    assert "Final summary" not in output
+    run, = _store(home).list_runs()
+    if verbose:
+        assert f"[agent=main run={run.run_id} status=running] Model turn 1" in output
+        assert output.count("Running tool: read_file") == 2
+        assert output.count("Tool read_file: succeeded") == 2
+    else:
+        assert output.count("Read files (2 calls)") == 1
+        assert run.run_id not in output
+        assert "Model turn" not in output
+        assert "Preparing tool" not in output
+    assert "Waiting for tool slot" not in output
 
 
 def test_real_run_requires_api_key(tmp_path: Path, monkeypatch, capsys) -> None:  # type: ignore[no-untyped-def]
@@ -496,7 +535,8 @@ def test_run_answers_text_wait_and_finishes_in_same_process(
     captured = capsys.readouterr()
     runs = _store(home).list_runs()
     assert exit_code == 0
-    assert "Input received; resuming run" in captured.out
+    assert captured.out.count("Which button color") == 1
+    assert "Input required" in captured.out
     assert "Applied the user's choice." in captured.out
     assert len(runs) == 1
     assert runs[0].status is RunStatus.COMPLETED
@@ -662,7 +702,7 @@ def test_batch_wait_does_not_block_sibling_and_joins_after_resume(
                         stop_reason="end_turn",
                     )
                 calls = (
-                    ToolCall("ask", "wait_for_text", {"prompt": "Which file?"}),
+                    ToolCall("ask", "ask_user", {"prompt": "Which file?"}),
                 )
             elif initial_prompt(context) == "Review":
                 return ModelTurn(
@@ -1034,7 +1074,7 @@ def test_child_answer_resumes_while_sibling_keeps_working(
                        for m in context.messages for b in m.content):
                     resumed.set()
                     return _finish("Explorer finished")
-                return cli._tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which file?"}))
+                return cli._tool_turn(ToolCall("ask", "ask_user", {"prompt": "Which file?"}))
             if initial_prompt(context) == "Review":
                 if any(b.get("type") == "tool_result"
                        for m in context.messages for b in m.content):
@@ -1056,6 +1096,7 @@ def test_child_answer_resumes_while_sibling_keeps_working(
             return "/exit"
         prompting.set()
         assert sibling_worked.wait(2), "Sibling tools must run while input is pending"
+        print("Answered text prompt")
         return "evidence.txt"
 
     monkeypatch.setenv("KEYLINE_HOME", str(tmp_path / "state"))
@@ -1069,13 +1110,11 @@ def test_child_answer_resumes_while_sibling_keeps_working(
     assert all(run.status is RunStatus.COMPLETED for run in (parent, explorer, reviewer))
     assert resumed.is_set()
     output = capsys.readouterr().out
-    for run in (parent, explorer, reviewer):
-        assert f"agent={run.agent_spec_id} run={run.run_id}" in output
-    assert "status=waiting wait=text" in output
-    assert (
-        f"[agent=reviewer run={reviewer.run_id} status=running] Running tool: read_file"
-    ) in output
-    assert f"[agent=explorer run={explorer.run_id} status=running] Model turn 2" in output
+    prompt = f"[explorer {explorer.run_id[:8]}] Input required\nWhich file?"
+    progress = f"[reviewer {reviewer.run_id[:8]}] • Read files"
+    assert output.index(prompt) < output.index("Answered text prompt") < output.index(progress)
+    assert output.count("Which file?") == 1
+    assert "Joined both" in output
 
 
 def _finish(text: str) -> ModelTurn:
@@ -1131,6 +1170,7 @@ def test_child_approval_wait_allows_sibling_tools(
     def answer(_prompt: str) -> str:
         approval_pending.set()
         assert sibling_worked.wait(2), "Approval must not occupy the workspace execution slot"
+        print("Answered approval prompt")
         return decision
 
     monkeypatch.setenv("KEYLINE_HOME", str(tmp_path / "state"))
@@ -1146,10 +1186,12 @@ def test_child_approval_wait_allows_sibling_tools(
     parent, explorer, reviewer = store.list_runs(parent.session_id)
     assert all(run.status is RunStatus.COMPLETED for run in (parent, explorer, reviewer))
     output = capsys.readouterr().out
-    assert f"[agent=explorer run={explorer.run_id} status=waiting wait=approval]" in output
-    assert (
-        f"[agent=reviewer run={reviewer.run_id} status=running] Running tool: read_file"
-    ) in output
+    prompt = f"[explorer {explorer.run_id[:8]}] Approval required"
+    progress = f"[reviewer {reviewer.run_id[:8]}] • Read files"
+    assert output.index(prompt) < output.index("Answered approval prompt") < output.index(progress)
+    assert output.count("Approval required") == 1
+    assert f"  cwd: {tmp_path}" in output
+    assert f"  argv: {sys.executable}" in output
 
 
 def test_text_and_approval_prompts_share_one_input_queue(
@@ -1180,7 +1222,7 @@ def test_text_and_approval_prompts_share_one_input_queue(
                 if any("User response:" in str(b.get("text", ""))
                        for m in context.messages for b in m.content):
                     return _finish("Explorer finished")
-                return cli._tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which color?"}))
+                return cli._tool_turn(ToolCall("ask", "ask_user", {"prompt": "Which color?"}))
             if initial_prompt(context) == "Review":
                 if any(b.get("type") == "tool_result"
                        for m in context.messages for b in m.content):
@@ -1264,7 +1306,7 @@ def test_resume_secret_command_waiting_for_approval(
         memory = EphemeralSecretStore()
         runner = SecretCommandRunner(memory.consumer(), lambda *_: False, wait_for_approval)
         await start_run(
-            session, run, ScriptedModel([cli._tool_turn(ToolCall("ask", "wait_for_secret", {
+            session, run, ScriptedModel([cli._tool_turn(ToolCall("ask", "request_secret", {
                 "prompt": "Enter the test key", "purpose": "authenticate command",
                 "environment_variable": "TEST_API_KEY",
             }))]), registry, request="Verify an authenticated command",

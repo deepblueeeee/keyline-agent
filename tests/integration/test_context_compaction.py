@@ -205,7 +205,7 @@ async def test_compacted_multi_tool_turn_then_wait_and_resume(tmp_path: Path) ->
         pressure_trigger_ratio=0.35, protected_recent_tokens=200,
     )
     spec = replace(
-        TEST_AGENT_SPEC, default_budget=policy, allowed_tools=frozenset({"probe", "wait_for_text"}),
+        TEST_AGENT_SPEC, default_budget=policy, allowed_tools=frozenset({"probe", "ask_user"}),
     )
     first = ScriptedModel([
         ModelTurn(
@@ -218,9 +218,9 @@ async def test_compacted_multi_tool_turn_then_wait_and_resume(tmp_path: Path) ->
         ),
         compaction_turn("First probe succeeded. Second probe failed.", state="Ready to ask"),
         ModelTurn(
-            ({"type": "tool_use", "id": "ask", "name": "wait_for_text",
+            ({"type": "tool_use", "id": "ask", "name": "ask_user",
               "input": {"prompt": "Continue?"}},),
-            (ToolCall("ask", "wait_for_text", {"prompt": "Continue?"}),),
+            (ToolCall("ask", "ask_user", {"prompt": "Continue?"}),),
             "tool_use",
         ),
     ])

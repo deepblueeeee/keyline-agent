@@ -1,4 +1,4 @@
-"""Definition and dependency preparation for the model-facing text wait tool."""
+"""Ask the user a non-sensitive question."""
 
 from __future__ import annotations
 
@@ -6,12 +6,12 @@ from keyline_agent.models.base import ToolDefinition
 from keyline_agent.models.protocol import ToolCall
 from keyline_agent.runtime.state import Dependency, ToolResult
 
-TEXT_WAIT_TOOL = ToolDefinition(
-    name="wait_for_text",
+ASK_USER_TOOL = ToolDefinition(
+    name="ask_user",
     description=(
-        "Pause the run to ask for a non-sensitive fact that cannot be inferred from "
-        "the workspace. Never use this for passwords, API keys, tokens, or other secrets. "
-        "It may be combined only with other wait requests."
+        "Ask the user a question when a missing fact or decision is needed to proceed. "
+        "Use what you can learn from the request and workspace first. The answer arrives "
+        "as a user message. Never ask for passwords, API keys, tokens, or other secrets here."
     ),
     input_schema={
         "type": "object",

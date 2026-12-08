@@ -101,27 +101,24 @@ def _system_prompt(
         protocol.append(
             "- Commands follow the user's local approval policy. If denied, do not claim they ran."
         )
-    if "wait_for_text" in tool_names:
-        protocol.extend(
-            (
-                "- Use wait_for_text for non-sensitive user input; never use it "
-                "for credentials.",
-                "- The answer arrives as a user continuation message.",
-            )
-        )
-    if "wait_for_secret" in tool_names:
+    if "ask_user" in tool_names:
         protocol.append(
-            "- Use wait_for_secret for a credential. A continuation message provides "
-            "the opaque handle once it is available."
+            "- Use ask_user when you need a non-sensitive fact or decision from the user. "
+            "Their answer arrives as a user message."
         )
-    wait_tools = tuple(
-        name for name in ("wait_for_text", "wait_for_secret") if name in tool_names
+    if "request_secret" in tool_names:
+        protocol.append(
+            "- Use request_secret to ask the user to enter a credential privately. "
+            "You will receive an opaque handle once it is available."
+        )
+    input_tools = tuple(
+        name for name in ("ask_user", "request_secret") if name in tool_names
     )
-    if wait_tools:
+    if input_tools:
         protocol.append(
-            "- A turn may request multiple waits, but it must contain only "
-            + " or ".join(wait_tools)
-            + " tool calls. The run continues after every requested input is resolved."
+            "- You may ask for multiple inputs in a single turn. Include only "
+            + " or ".join(input_tools)
+            + " calls in that turn. You can continue after all the inputs arrive."
         )
     if "run_command_with_secret" in tool_names:
         protocol.append(

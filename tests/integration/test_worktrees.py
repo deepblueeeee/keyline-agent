@@ -677,7 +677,7 @@ async def test_preparation_and_secret_process_use_bound_workspace(tmp_path: Path
         async def complete(self, context: ModelContext, _tools):
             self.step += 1
             if self.step == 1:
-                return turn(ToolCall("wait", "wait_for_secret", {
+                return turn(ToolCall("wait", "request_secret", {
                     "prompt": "Enter a test Secret", "purpose": "Verify bound workspace",
                     "environment_variable": "TEST_API_KEY",
                 }))
@@ -1281,7 +1281,7 @@ async def test_session_resume_recovers_cleanup_without_reapplying_integration(
     reopened = SQLiteStateStore(case.store.database_path)
     monkeypatch.setattr(cli, "_state_store", lambda: reopened)
     monkeypatch.setattr(cli, "_create_real_model", lambda _model: ScriptedModel([done()]))
-    args = Namespace(session_id=case.session.session_id)
+    args = Namespace(session_id=case.session.session_id, verbose=False)
     assert await cli._resume_session(args) == 0
     assert await cli._resume_session(args) == 0
     recovered = reopened.load_worktree(child.run_id)

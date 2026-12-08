@@ -218,8 +218,8 @@ async def test_request_prefix_survives_plan_memory_wait_and_followup(tmp_path: P
         calls(("clear", "update_plan", {"steps": []})),
         calls(("memory", "append_memory", {"content": "Updated convention"})),
         calls(
-            ("ask", "wait_for_text", {"prompt": "Which version?"}),
-            ("secret", "wait_for_secret", {
+            ("ask", "ask_user", {"prompt": "Which version?"}),
+            ("secret", "request_secret", {
                 "prompt": "Enter the key", "purpose": "integration test",
                 "environment_variable": "TEST_API_KEY",
             }),

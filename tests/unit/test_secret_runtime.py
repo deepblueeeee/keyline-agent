@@ -62,7 +62,7 @@ async def test_secret_dependency_and_command_complete_without_model_leak(
     state_store.create_session(session)
     wait_call = ToolCall(
         "ask-secret",
-        "wait_for_secret",
+        "request_secret",
         {
             "prompt": "Enter the integration test API key",
             "purpose": "authenticate the local integration test",
@@ -96,7 +96,7 @@ async def test_secret_dependency_and_command_complete_without_model_leak(
     assert handle.secret_handle not in immediate["content"]
     assert dependency.dependency_id not in immediate["content"]
     wait_definition = next(
-        tool for tool in first_model.tool_sets[0] if tool.name == "wait_for_secret"
+        tool for tool in first_model.tool_sets[0] if tool.name == "request_secret"
     )
     assert wait_definition.input_schema["required"] == [
         "prompt",
@@ -160,7 +160,7 @@ async def test_secret_wait_mixed_with_other_tool_has_no_side_effect(tmp_path: Pa
             _tool_turn(
                 ToolCall(
                     "ask",
-                    "wait_for_secret",
+                    "request_secret",
                     {
                         "prompt": "Key?",
                         "purpose": "test",

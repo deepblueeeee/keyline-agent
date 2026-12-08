@@ -67,7 +67,7 @@ async def test_workspace_snapshot_survives_live_edits_resume_and_followup(tmp_pa
     registry = create_default_registry(lambda *_: True, memory_workspace=session.workspace)
     agent = replace(
         TEST_AGENT_SPEC,
-        allowed_tools={"read_memory", "append_memory", "edit_memory", "wait_for_text"},
+        allowed_tools={"read_memory", "append_memory", "edit_memory", "ask_user"},
     )
     append_memory(tmp_path, "From another session")
     run = Run(session.session_id, "test")
@@ -75,7 +75,7 @@ async def test_workspace_snapshot_survives_live_edits_resume_and_followup(tmp_pa
         tool("read_memory"),
         tool("append_memory", content="A new shared rule"),
         tool("edit_memory", old_text="Original convention", new_text="Updated convention"),
-        tool("wait_for_text", prompt="Continue?"),
+        tool("ask_user", prompt="Continue?"),
     ])
     await start_run(
         session, run, first, registry,
@@ -278,7 +278,7 @@ async def test_waiting_on_memory_lock_allows_other_run_to_write(
     if phase == "initialization":
         monkeypatch.setattr(cli, "_create_real_model", lambda _name: ScriptedModel([DONE]))
         operation = cli._run_real(Namespace(
-            repo=str(tmp_path), model=None, request="Start", max_steps=None,
+            repo=str(tmp_path), model=None, request="Start", max_steps=None, verbose=False,
         ))
     else:
         await create_session(store, session)

@@ -107,10 +107,10 @@ async def test_resumed_run_uses_current_agent_configuration(tmp_path) -> None:
     )
     registry = create_default_registry(lambda _cwd, _argv: True)
     original_spec = AgentSpec(
-        "main", "old-model", "Old instructions", allowed_tools={"wait_for_text"}
+        "main", "old-model", "Old instructions", allowed_tools={"ask_user"}
     )
     first_model = ScriptedModel(
-        [_tool_turn(ToolCall("ask", "wait_for_text", {"prompt": "Which color?"}))]
+        [_tool_turn(ToolCall("ask", "ask_user", {"prompt": "Which color?"}))]
     )
 
     await start_run(
@@ -120,9 +120,9 @@ async def test_resumed_run_uses_current_agent_configuration(tmp_path) -> None:
 
     assert run.status is RunStatus.WAITING
     assert "Old instructions" in first_model.contexts[0].system_prompt
-    assert "wait_for_text" in first_model.contexts[0].system_prompt
+    assert "ask_user" in first_model.contexts[0].system_prompt
     assert "read_file" not in first_model.contexts[0].system_prompt
-    assert {tool.name for tool in first_model.tool_sets[0]} == {"wait_for_text"}
+    assert {tool.name for tool in first_model.tool_sets[0]} == {"ask_user"}
 
     restored_session = store.load_session(session.session_id)
     restored_run = store.load_run(run.run_id)
@@ -146,7 +146,7 @@ async def test_resumed_run_uses_current_agent_configuration(tmp_path) -> None:
     assert "New instructions" in second_model.contexts[0].system_prompt
     assert "Old instructions" not in second_model.contexts[0].system_prompt
     assert "read_file" in second_model.contexts[0].system_prompt
-    assert "wait_for_text" not in second_model.contexts[0].system_prompt
+    assert "ask_user" not in second_model.contexts[0].system_prompt
     assert {tool.name for tool in second_model.tool_sets[0]} == {"read_file"}
 
 

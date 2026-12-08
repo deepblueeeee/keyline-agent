@@ -101,11 +101,14 @@ def _spec_for_run(run: Run, specs: Mapping[str, AgentSpec]) -> AgentSpec:
 
 
 def _interactive_approval(cwd: Path, argv: tuple[str, ...], *, with_secret: bool = False) -> bool:
-    details = f"Approval required\n  cwd: {cwd}\n  argv: {shlex.join(argv)}"
+    title = "Approval required"
+    run = current_run()
+    if run is not None:
+        title = format_run_message(run, title)
+    details = f"{title}\n  cwd: {cwd}\n  argv: {shlex.join(argv)}"
     if with_secret:
         details += "\n  A one-time Secret will be supplied to this command."
-    run = current_run()
-    print(format_run_message(run, details, waiting="approval") if run else details, flush=True)
+    print(details, flush=True)
     if not sys.stdin.isatty():
         print("Denied: stdin is not interactive")
         return False
@@ -126,11 +129,6 @@ def _approval_callback(
 ) -> ApprovalCallback:
     def approve(cwd: Path, argv: tuple[str, ...]) -> bool:
         if requires_approval(mode, cwd, argv, with_secret=with_secret):
-            run = current_run()
-            if run is not None:
-                print(format_run_message(
-                    run, "Waiting for command approval", waiting="approval"
-                ), flush=True)
             if terminal is not None:
                 with terminal.slot():
                     return _interactive_approval(cwd, argv, with_secret=with_secret)
@@ -146,11 +144,6 @@ def _async_approval_callback(
     async def approve(cwd: Path, argv: tuple[str, ...]) -> bool:
         if not requires_approval(mode, cwd, argv, with_secret=with_secret):
             return True
-        run = current_run()
-        if run is not None:
-            print(format_run_message(
-                run, "Waiting for command approval", waiting="approval"
-            ), flush=True)
         return await terminal.read(
             lambda: _interactive_approval(cwd, argv, with_secret=with_secret)
         )
@@ -209,11 +202,8 @@ def _resume_command(session: Session) -> str:
 
 
 def _read_dependency_response(session: Session, run: Run, dependency: Dependency) -> str | None:
-    details = (
-        f"Input required\n  session: {session.session_id}\n"
-        f"  dependency: {dependency.dependency_id}\n  question: {dependency.prompt}"
-    )
-    print(format_run_message(run, details, waiting="text"), flush=True)
+    title = format_run_message(run, "Input required")
+    print(f"{title}\n{dependency.prompt}", flush=True)
     if not sys.stdin.isatty():
         print("Run remains waiting because stdin is not interactive.")
         print(f"Resume with: {_resume_command(session)}")
@@ -234,12 +224,12 @@ def _read_secret_value(session: Session, run: Run, dependency: Dependency) -> st
     handle = run.secret_handle_for(dependency)
     if handle is None:
         raise KeylineError(f"Secret dependency {dependency.dependency_id} has no handle metadata")
-    details = (
-        f"Secret input required\n  session: {session.session_id}\n"
-        f"  dependency: {dependency.dependency_id}\n  request: {dependency.prompt}\n"
-        f"  purpose: {handle.purpose}\n  target: {handle.environment_variable}"
+    title = format_run_message(run, "Secret input required")
+    print(
+        f"{title}\n{dependency.prompt}\n  purpose: {handle.purpose}\n"
+        f"  target: {handle.environment_variable}",
+        flush=True,
     )
-    print(format_run_message(run, details, waiting="secret"), flush=True)
     if not sys.stdin.isatty():
         print("Run remains waiting because stdin is not interactive.")
         print(f"Resume with: {_resume_command(session)}")
@@ -257,7 +247,7 @@ def _read_secret_value(session: Session, run: Run, dependency: Dependency) -> st
 
 
 def _print_final_summary(run: Run) -> None:
-    print(format_run_message(run, "Final summary\n" + (run.final_summary or "(none)")), flush=True)
+    print("\n" + (run.final_summary or "(none)"), flush=True)
 
 
 async def _resolve_run_input(
@@ -272,7 +262,7 @@ async def _resolve_run_input(
             if response is None:
                 return None
             if not response.strip():
-                print("Response must not be empty; the run is still waiting.")
+                terminal.write("Response must not be empty; the run is still waiting.")
                 continue
             continuation = resolve_text_dependency(session, run, dependency.dependency_id, response)
         elif dependency.kind is DependencyKind.SECRET:
@@ -282,7 +272,7 @@ async def _resolve_run_input(
             if secret_value is None:
                 return None
             if secret_value == "":
-                print("Secret must not be empty; the run is still waiting.")
+                terminal.write("Secret must not be empty; the run is still waiting.")
                 continue
             continuation = resolve_secret_dependency(
                 session,
@@ -322,7 +312,7 @@ async def _drive_run(
             run,
             model,
             registry,
-            emit=RunReporter(run, print),
+            emit=RunReporter(run, terminal.write, terminal.verbose),
             store=store,
             secret_command_runner=secret_command_runner,
             context_manager=context_manager,
@@ -353,10 +343,10 @@ def _print_terminal_run(run: Run) -> int:
     )
 
 
-def _read_next_request(session: Session) -> str | None:
+def _read_next_request() -> str | None:
     if not sys.stdin.isatty():
         return None
-    print(f"\nSession {session.session_id} is ready for the next request.")
+    print()
     while True:
         try:
             request = input("You: ")
@@ -400,7 +390,7 @@ async def _process_current_run(
         return _print_terminal_run(run), run
 
     terminal = terminal or TerminalInput()
-    reporter = RunReporter(run, print)
+    reporter = RunReporter(run, terminal.write, terminal.verbose)
     agent_spec = _spec_for_run(run, agent_specs)
     current_model = model or _create_real_model(model_name_for_run(run, agent_spec))
     delegation = DelegationRuntime(
@@ -492,14 +482,15 @@ async def _drive_session(
         return result_code
 
     while True:
-        request = _read_next_request(session)
+        request = _read_next_request()
         if request is None:
             return 0
         runs = store.list_runs(session.session_id)
         spec = _spec_for_run(run, agent_specs)
         run = create_followup_run(session, runs, max_steps=spec.default_max_steps)
         initialize_run(session, run, request, store=store, agent_spec=spec)
-        print(format_run_message(run, f"Run started: {run.run_id}"), flush=True)
+        if terminal.verbose:
+            terminal.write(format_run_message(run, "Run started", verbose=True))
         result_code, run = await _process_current_run(
             session,
             run,
@@ -526,7 +517,7 @@ async def _run_real(args: argparse.Namespace) -> int:
     _announce_approval_mode(settings.approval_mode)
     store = _state_store()
     session = Session(workspace=workspace)
-    terminal = TerminalInput()
+    terminal = TerminalInput(verbose=args.verbose)
     approval = _approval_callback(settings.approval_mode, terminal=terminal)
     registry = create_default_registry(
         approval, async_approval=_async_approval_callback(settings.approval_mode, terminal),
@@ -550,8 +541,9 @@ async def _run_real(args: argparse.Namespace) -> int:
     except BaseException:
         await close_model(model)
         raise
-    print(f"Session created: {session.session_id}")
-    print(format_run_message(run, f"Run started: {run.run_id}"), flush=True)
+    terminal.write(f"Session {session.session_id} · {workspace.name or workspace}")
+    if terminal.verbose:
+        terminal.write(format_run_message(run, "Run started", verbose=True))
     secret_writer, secret_command_runner = _create_secret_capabilities(
         _approval_callback(settings.approval_mode, with_secret=True, terminal=terminal),
         _async_approval_callback(settings.approval_mode, terminal, with_secret=True),
@@ -591,7 +583,7 @@ async def _resume_session(args: argparse.Namespace) -> int:
     await run_blocking(lambda: reclaim_session_worktrees(session, store, WorktreeManager(), print))
     settings = load_runtime_settings()
     _announce_approval_mode(settings.approval_mode)
-    terminal = TerminalInput()
+    terminal = TerminalInput(verbose=args.verbose)
     approval = _approval_callback(settings.approval_mode, terminal=terminal)
     registry = create_default_registry(
         approval, async_approval=_async_approval_callback(settings.approval_mode, terminal),
@@ -802,7 +794,7 @@ def add(left: int, right: int) -> int:
     )
 
 
-async def _run_demo(_args: argparse.Namespace) -> int:
+async def _run_demo(args: argparse.Namespace) -> int:
     fixture = Path(__file__).resolve().parents[2] / "examples" / "minimal_task"
     if not fixture.is_dir():
         raise KeylineError(f"Bundled demo fixture is missing: {fixture}")
@@ -831,7 +823,7 @@ async def _run_demo(_args: argparse.Namespace) -> int:
             _demo_model(),
             registry,
             request="Implement the missing calculator.add function",
-            emit=print,
+            emit=RunReporter(run, print, args.verbose),
             store=store,
             agent_spec=demo_spec,
         )
@@ -914,6 +906,9 @@ def _parser() -> argparse.ArgumentParser:
 
     demo_parser = subparsers.add_parser("demo", help="run the offline scripted demo")
     demo_parser.set_defaults(handler=_run_demo)
+
+    for command in (run_parser, resume_parser, demo_parser):
+        command.add_argument("--verbose", action="store_true", help="show detailed runtime logs")
 
     config_parser = subparsers.add_parser(
         "config",

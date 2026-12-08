@@ -43,7 +43,7 @@ def _waiting_run(session: Session) -> tuple[Run, list[ModelMessage]]:
                     {
                         "type": "tool_use",
                         "id": "ask-1",
-                        "name": "wait_for_text",
+                        "name": "ask_user",
                         "input": {"prompt": "发布按钮使用什么颜色？"},
                     },
                 ),
