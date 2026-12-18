@@ -155,7 +155,6 @@ async def _execute_tool_calls(
     emit: EmitCallback,
     store: RunStore,
     pending_messages: list[ModelMessage],
-    scheduler: CooperativeScheduler,
     worktrees: WorktreeManager | None,
     allowed_tools: frozenset[str],
 ) -> tuple[ToolResult, ...]:
@@ -171,7 +170,7 @@ async def _execute_tool_calls(
                     result = ToolResult(False, stderr="Tool is no longer allowed for this agent")
             else:
                 result = await execute_tool_call(
-                    session, run, call, registry, secret_command_runner, emit, store, scheduler,
+                    session, run, call, registry, secret_command_runner, emit, store,
                     worktrees=worktrees, allowed=allowed,
                 )
             results.append(result)
@@ -530,7 +529,6 @@ async def _run_turns(
                         emit,
                         store,
                         pending_messages,
-                        scheduler,
                         worktrees,
                         agent_spec.allowed_tools,
                     )

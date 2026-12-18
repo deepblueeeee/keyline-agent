@@ -115,54 +115,10 @@ async def test_one_context_scope_has_only_one_active_run(tmp_path: Path) -> None
 
 
 @run_async
-async def test_blocking_tools_are_serial_and_do_not_block_model_requests() -> None:
-    scheduler = CooperativeScheduler()
-    started = threading.Event()
-    release = threading.Event()
-    second_started = threading.Event()
-    calls: list[str] = []
-
-    def first_tool() -> ToolResult:
-        calls.append("first")
-        started.set()
-        assert release.wait(2)
-        return ToolResult(ok=True)
-
-    def second_tool() -> ToolResult:
-        calls.append("second")
-        second_started.set()
-        return ToolResult(ok=True)
-
-    async def execute(tool) -> ToolResult:
-        async with scheduler.tool_slot():
-            return await run_blocking(tool)
-
-    first = asyncio.create_task(execute(first_tool))
-    second = None
-    try:
-        assert await asyncio.to_thread(started.wait, 1)
-        second = asyncio.create_task(execute(second_tool))
-        model = ControlledModel()
-        request = asyncio.create_task(scheduler.model(model).complete(_context("model"), ()))
-        assert await asyncio.wait_for(model.started.get(), 1) == "model"
-        model.releases["model"].set()
-        await request
-        assert not second_started.is_set()
-    finally:
-        release.set()
-        await first
-        if second is not None:
-            await second
-    assert calls == ["first", "second"]
-
-
-@run_async
-async def test_cancelling_tool_keeps_slot_until_thread_finishes() -> None:
-    scheduler = CooperativeScheduler()
+async def test_cancelling_blocking_worker_waits_for_thread_to_finish() -> None:
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
-    next_started = threading.Event()
 
     def tool() -> ToolResult:
         started.set()
@@ -170,31 +126,18 @@ async def test_cancelling_tool_keeps_slot_until_thread_finishes() -> None:
         finished.set()
         return ToolResult(ok=True)
 
-    def next_tool() -> ToolResult:
-        assert finished.is_set()
-        next_started.set()
-        return ToolResult(ok=True)
-
-    async def execute(handler) -> ToolResult:
-        async with scheduler.tool_slot():
-            return await run_blocking(handler)
-
-    first = asyncio.create_task(execute(tool))
-    second = None
+    first = asyncio.create_task(run_blocking(tool))
     try:
         assert await asyncio.to_thread(started.wait, 1)
         first.cancel()
-        second = asyncio.create_task(execute(next_tool))
         await asyncio.sleep(0)
         assert not first.done()
-        assert not next_started.is_set()
+        assert not finished.is_set()
     finally:
         release.set()
         with pytest.raises(asyncio.CancelledError):
             await first
-        if second is not None:
-            await second
-    assert next_started.is_set()
+    assert finished.is_set()
 
 
 @pytest.mark.parametrize("entry", ("start", "resume", "continue"))

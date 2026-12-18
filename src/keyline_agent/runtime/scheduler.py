@@ -1,10 +1,10 @@
-"""Concurrent model requests and serial workspace tools for durable runs."""
+"""Concurrent model requests and durable run scheduling."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
-from contextlib import asynccontextmanager, contextmanager
+from collections.abc import Awaitable, Callable, Iterator, Sequence
+from contextlib import contextmanager
 from typing import TypeVar
 from weakref import WeakKeyDictionary
 
@@ -30,13 +30,12 @@ _SCOPE_OWNERS: WeakKeyDictionary[
 
 
 class CooperativeScheduler:
-    """Run children cooperatively, limiting requests and serializing workspace tools."""
+    """Run children cooperatively while limiting concurrent model requests."""
 
     def __init__(self, max_model_requests: int = 4) -> None:
         if type(max_model_requests) is not int or max_model_requests < 1:
             raise ValueError("max_model_requests must be an integer >= 1")
         self._requests = asyncio.Semaphore(max_model_requests)
-        self._tools = asyncio.Lock()
 
     def model(self, model: ModelAdapter) -> ModelAdapter:
         """Apply the same request limit to all agent turns."""
@@ -124,12 +123,6 @@ class CooperativeScheduler:
                 yield
         finally:
             del owners[scope_id]
-
-    @asynccontextmanager
-    async def tool_slot(self) -> AsyncIterator[None]:
-        """Serialize intent, execution, and result persistence across workspace tools."""
-        async with self._tools:
-            yield
 
     def waiting_child(self, children: Sequence[Run]) -> Run | None:
         return next(

@@ -18,7 +18,7 @@ flowchart TD
 
 1. **执行一轮。** Runtime 组装角色指令、运行状态和当前上下文，请求模型决定下一步，再执行工具调用并写回结果。较长的工具输出保存为本地 Artifact，模型可通过文件工具按需读取完整内容。 [Agent Loop](src/keyline_agent/runtime/loop.py) · [工具输出投影](src/keyline_agent/context/projection.py)
 2. **等待与恢复。** 用户补充的文本或敏感输入绑定到具体的等待项，收到后续接原 Run。Shell 默认自动放行识别出的工作区只读命令，其他命令逐次确认。敏感值通过专用路径交给命令。工作区工具执行前后会保存断点，重启后按工具的重放策略恢复。普通 Shell 命令的结果如果无法确认，Runtime 会停下来报告该调用。 [输入处理](src/keyline_agent/cli.py) · [工具执行与重放](src/keyline_agent/runtime/tool_execution.py) · [SQLite 存储](src/keyline_agent/storage/sqlite.py)
-3. **委派与汇合。** 主 Run 可一轮委派多个探索、审查或实现任务。可运行的子 Run 可以并发请求模型，工作区工具串行执行。一个子 Run 等待输入时，其他子 Run 仍可推进。整批结束后，主 Run 一次收到结构化结果。实现任务在独立的 Git worktree 里修改，主 Run 可以检查 diff 和测试结果，再选择合入。 [调度器](src/keyline_agent/runtime/scheduler.py) · [任务委派](src/keyline_agent/runtime/delegation.py)
+3. **委派与汇合。** 主 Run 可一轮委派多个探索、审查或实现任务。可运行的子 Run 可以并发请求模型和执行工具。一个子 Run 等待输入时，其他子 Run 仍可推进。整批结束后，主 Run 一次收到结构化结果。实现任务在独立的 Git worktree 里修改，主 Run 可以检查 diff 和测试结果，再选择合入。 [调度器](src/keyline_agent/runtime/scheduler.py) · [任务委派](src/keyline_agent/runtime/delegation.py)
 
 ## 上下文与记忆
 

@@ -281,49 +281,6 @@ async def test_cancelled_tool_saves_its_outcome_before_recovery(
 
 
 @run_async
-async def test_cancelling_queued_tool_keeps_it_pending_without_execution(tmp_path: Path) -> None:
-    import asyncio
-
-    from keyline_agent.runtime.scheduler import CooperativeScheduler
-
-    session = Session(workspace=tmp_path)
-    store = SQLiteStateStore(tmp_path / "state.db")
-    store.create_session(session)
-    run = Run(session.session_id, "test")
-    spec = AgentSpec("test", "scripted", "Test queuing.", allowed_tools={"custom"})
-    registry = ToolRegistry()
-    calls = 0
-
-    def handler(_workspace, _arguments) -> ToolResult:
-        nonlocal calls
-        calls += 1
-        return ToolResult(ok=True)
-
-    registry.register(ToolBinding(
-        ToolDefinition("custom", "Test queuing", {"type": "object"}), handler,
-    ))
-    scheduler = CooperativeScheduler()
-    async with scheduler.tool_slot():
-        task = asyncio.create_task(start_run(
-            session, run, ScriptedModel([_turn(ToolCall("call", "custom", {}))]),
-            registry, request="queued tool", store=store, agent_spec=spec, scheduler=scheduler,
-        ))
-        await asyncio.sleep(0)
-        task.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await task
-    restored = store.load_run(run.run_id)
-    assert [tool.status for tool in restored.tool_runs] == [ToolRunStatus.PENDING]
-    assert calls == 0
-    await resume_run(
-        store.load_session(session.session_id), restored, ScriptedModel([_final()]),
-        registry, store=store, agent_spec=spec,
-    )
-    assert calls == 1
-    assert restored.status is RunStatus.COMPLETED
-
-
-@run_async
 async def test_pending_approval_can_be_requested_again_after_recovery(tmp_path: Path) -> None:
     import asyncio
 

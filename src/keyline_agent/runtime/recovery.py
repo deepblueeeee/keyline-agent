@@ -111,7 +111,7 @@ async def resume_run(
             try:
                 results = await _execute_tool_calls(
                     session, run, tuple(calls), registry, secret_command_runner,
-                    output, store, pending, scheduler,
+                    output, store, pending,
                     delegation.worktrees if delegation is not None else None,
                     agent_spec.allowed_tools,
                 )

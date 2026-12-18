@@ -1227,7 +1227,7 @@ def test_child_approval_wait_allows_sibling_tools(
 
     def answer(_prompt: str) -> str:
         approval_pending.set()
-        assert sibling_worked.wait(2), "Approval must not occupy the workspace execution slot"
+        assert sibling_worked.wait(2), "Approval must not block sibling work"
         print("Answered approval prompt")
         return decision
 

@@ -1,4 +1,4 @@
-"""Prepare tools without holding the workspace slot, then persist execution and outcome."""
+"""Prepare tools, persist execution intent, and commit the outcome."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from keyline_agent.models.protocol import ToolCall
 from keyline_agent.runtime.errors import AgentLoopError, ToolOutcomeUnknownError
 from keyline_agent.runtime.persistence import RunStore
 from keyline_agent.runtime.progress import emit_detail
-from keyline_agent.runtime.scheduler import CooperativeScheduler, run_blocking
+from keyline_agent.runtime.scheduler import run_blocking
 from keyline_agent.runtime.state import (
     ReplayPolicy,
     Run,
@@ -79,7 +79,6 @@ async def execute_tool_call(
     secret_command_runner: SecretCommandRunner | None,
     emit: Callable[[str], None],
     store: RunStore,
-    scheduler: CooperativeScheduler,
     *,
     worktrees: WorktreeManager | None = None,
     allowed: bool,
@@ -136,51 +135,49 @@ async def execute_tool_call(
         if isinstance(prepared, ToolResult):
             tool.transition(ToolRunStatus.RUNNING)
             return _save_result(session, run, tool, prepared, store)
-        emit_detail(emit, f"Acquiring tool slot: {call.name}")
-        async with scheduler.tool_slot():
-            check_cancelled()
-            if tree is not None:
-                await run_blocking(lambda: worktrees.validate(tree))
-            tool.transition(ToolRunStatus.RUNNING)
-            store.checkpoint_run(session, run)
-            summary = {
-                "run_tests": "• Running tests…",
-                "run_shell": "• Running command…",
-                "run_command_with_secret": "• Running Secret command…",
-            }.get(call.name)
-            emit_detail(emit, f"Running tool: {call.name}", summary=summary)
+        check_cancelled()
+        if tree is not None:
+            await run_blocking(lambda: worktrees.validate(tree))
+        tool.transition(ToolRunStatus.RUNNING)
+        store.checkpoint_run(session, run)
+        summary = {
+            "run_tests": "• Running tests…",
+            "run_shell": "• Running command…",
+            "run_command_with_secret": "• Running Secret command…",
+        }.get(call.name)
+        emit_detail(emit, f"Running tool: {call.name}", summary=summary)
 
-            async def execute() -> ToolResult | BaseException:
-                try:
-                    try:
-                        result = await run_blocking(prepared)
-                    except (Exception, asyncio.CancelledError):
-                        tool.transition(ToolRunStatus.UNKNOWN)
-                        raise
-                    finally:
-                        if secret_run is not None:
-                            for handle in secret_run.secret_handles:
-                                current = run.secret_handle_by_id(handle.secret_handle)
-                                if current is not None:
-                                    current.status = handle.status
-                                    current.updated_at = handle.updated_at
-                        if tool.status is ToolRunStatus.UNKNOWN:
-                            store.checkpoint_run(session, run)
-                    return _save_result(session, run, tool, result, store)
-                except BaseException as exc:
-                    return exc
-
-            task = asyncio.create_task(execute(), name=f"tool:{call.id}")
+        async def execute() -> ToolResult | BaseException:
             try:
-                outcome = await asyncio.shield(task)
-            except asyncio.CancelledError:
-                # External work has started: retain its slot until its outcome is durable.
-                while not task.done():
-                    try:
-                        await asyncio.shield(task)
-                    except asyncio.CancelledError:
-                        continue
-                raise
-            if isinstance(outcome, BaseException):
-                raise outcome
-            return outcome
+                try:
+                    result = await run_blocking(prepared)
+                except (Exception, asyncio.CancelledError):
+                    tool.transition(ToolRunStatus.UNKNOWN)
+                    raise
+                finally:
+                    if secret_run is not None:
+                        for handle in secret_run.secret_handles:
+                            current = run.secret_handle_by_id(handle.secret_handle)
+                            if current is not None:
+                                current.status = handle.status
+                                current.updated_at = handle.updated_at
+                    if tool.status is ToolRunStatus.UNKNOWN:
+                        store.checkpoint_run(session, run)
+                return _save_result(session, run, tool, result, store)
+            except BaseException as exc:
+                return exc
+
+        task = asyncio.create_task(execute(), name=f"tool:{call.id}")
+        try:
+            outcome = await asyncio.shield(task)
+        except asyncio.CancelledError:
+            # Keep the run active until the external work has a durable outcome.
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+            raise
+        if isinstance(outcome, BaseException):
+            raise outcome
+        return outcome

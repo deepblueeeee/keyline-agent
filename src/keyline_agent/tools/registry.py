@@ -47,7 +47,7 @@ class ToolRegistry:
     def prepare(
         self, name: str, workspace: Path, arguments: Mapping[str, Any]
     ) -> ToolPreparation:
-        """Resolve validation and approval before acquiring the workspace execution slot."""
+        """Resolve validation and approval before starting execution."""
         binding = self._bindings.get(name)
         if binding is None or binding.prepare is None:
             return lambda: self.execute(name, workspace, arguments)

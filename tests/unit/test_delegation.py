@@ -236,6 +236,9 @@ async def test_failed_child_does_not_prevent_sibling_or_batch_join(tmp_path: Pat
     assert parent.status is RunStatus.COMPLETED
     results = tuple(store.read_messages(parent.context_scope_id))[2].message.content
     assert [block["is_error"] for block in results] == [True, False]
+    failed = json.loads(results[0]["content"])
+    assert failed["status"] == "failed"
+    assert failed["error"]
 
 
 @run_async
@@ -405,37 +408,6 @@ async def test_paused_child_joins_once_after_truncation_and_restart(tmp_path: Pa
     assert len(reopened.list_runs(session.session_id)) == 2
     assert _child_result(reopened, parent)["summary"] == "Child finished"
     assert len(tuple(reopened.read_messages(parent.context_scope_id))) == 4
-
-
-@run_async
-async def test_child_failure_is_a_structured_tool_error_for_parent(tmp_path: Path) -> None:
-    setup = _setup(
-        tmp_path,
-        [
-            _tool_turn(
-                ToolCall("delegate-1", "delegate", {"agent_spec_id": "explorer", "goal": "Explore"})
-            ),
-            _final("Handled child failure"),
-        ],
-        [ModelTurn(content=(), stop_reason="end_turn")],
-    )
-    session, store, parent, main_spec, _, parent_model, _, registry, delegation = setup
-    await start_run(
-        session,
-        parent,
-        parent_model,
-        registry,
-        request="Parent goal",
-        store=store,
-        agent_spec=main_spec,
-        delegation=delegation,
-    )
-    child = store.list_runs(session.session_id)[1]
-    assert child.status is RunStatus.FAILED
-    assert parent.status is RunStatus.COMPLETED
-    result = _child_result(store, parent)
-    assert result["status"] == "failed"
-    assert result["error"]
 
 
 @run_async

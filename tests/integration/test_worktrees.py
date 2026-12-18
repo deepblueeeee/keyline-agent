@@ -191,6 +191,8 @@ async def test_worktree_child_reads_original_workspace_memory_and_cannot_write(
 @run_async
 async def test_parallel_implementers_and_read_only_worktree_review(tmp_path: Path) -> None:
     case = Scenario(tmp_path)
+    test_barrier = tmp_path / "test-barrier"
+    test_barrier.mkdir()
     waiting = asyncio.Event()
     started: set[str] = set()
     seen: dict[str, Path] = {}
@@ -213,8 +215,15 @@ async def test_parallel_implementers_and_read_only_worktree_review(tmp_path: Pat
                     }),
                     ToolCall("test", "run_tests", {
                         "argv": [sys.executable, "-c", (
-                            "from pathlib import Path; "
-                            f"assert Path('shared.txt').read_text().strip() == {request!r}; "
+                            "from pathlib import Path\nimport time\n"
+                            f"assert Path('shared.txt').read_text().strip() == {request!r}\n"
+                            f"barrier = Path({str(test_barrier)!r})\n"
+                            f"(barrier / {request!r}).touch()\n"
+                            "deadline = time.monotonic() + 10\n"
+                            "while len(list(barrier.iterdir())) < 3 "
+                            "and time.monotonic() < deadline:\n"
+                            "    time.sleep(0.01)\n"
+                            "assert len(list(barrier.iterdir())) == 3, 'Tests must overlap'\n"
                             "Path('new.txt').write_text('new'); Path('remove.txt').unlink()"
                         )],
                     }),
