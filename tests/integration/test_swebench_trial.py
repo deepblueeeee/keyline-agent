@@ -27,7 +27,7 @@ from keyline_agent.artifacts import store_text_artifact  # noqa: E402
 from keyline_agent.context.budget import ContextBudgetPolicy  # noqa: E402
 from keyline_agent.memory.workspace import append_memory, read_memory  # noqa: E402
 from keyline_agent.models.base import ModelLimits  # noqa: E402
-from keyline_agent.models.errors import ModelProviderError  # noqa: E402
+from keyline_agent.models.errors import ModelProviderError, ModelTimeoutError  # noqa: E402
 from keyline_agent.models.protocol import (  # noqa: E402
     ModelContext,
     ModelTurn,
@@ -316,6 +316,41 @@ def test_requests_are_capped_and_usage_is_written(tmp_path: Path) -> None:
         "cache_write_tokens": 3,
         "cache_read_tokens": 4,
     }
+
+
+def test_compaction_retry_preserves_timeout_in_ledger(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    checkout = tmp_path / "checkout"
+    checkout.mkdir()
+    spec = main_agent_spec("scripted", (), ContextBudgetPolicy(
+        context_window_tokens=14_000, reserved_output_tokens=500,
+        pressure_trigger_ratio=0.12, protected_recent_tokens=100,
+    ))
+    monkeypatch.setattr(swebench_run, "agent_setup", lambda *_: (ToolRegistry(), spec))
+
+    class TimeoutModel(ScriptedModel):
+        async def complete(self, context, tools):
+            if not self.contexts:
+                self.contexts.append(context)
+                raise ModelTimeoutError("Timed out")
+            return await super().complete(context, tools)
+
+    model = TimeoutModel([
+        compaction_turn("The old investigation is complete."),
+        ModelTurn(({"type": "text", "text": "done"},), stop_reason="end_turn"),
+    ])
+    stats = asyncio.run(swebench_run.run_agent(
+        Mock(path=checkout), "Recorded investigation " * 180, "scripted", model, tmp_path, BUDGET,
+    ))
+    assert stats["status"] == "completed"
+    assert stats["model_requests"] == 3 and stats["model_turns"] == 1
+    assert stats["compactions"] == {"rejected": 1, "committed": 1}
+    failed, compacted, final = read_records(tmp_path / "usage.jsonl")
+    assert failed["error"] == "ModelTimeoutError"
+    assert compacted["compaction"]["outcome"] == "committed"
+    assert [record["request"] for record in (failed, compacted, final)] == [1, 2, 3]
+    assert model.contexts[0] == model.contexts[1]
 
 
 def test_trial_records_committed_compaction_and_uses_fresh_state(

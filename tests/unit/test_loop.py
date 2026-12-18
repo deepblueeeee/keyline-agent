@@ -147,10 +147,20 @@ async def test_multiple_tools_execute_in_order_and_results_return_to_model(tmp_p
     assert (tmp_path / "b.txt").read_text(encoding="utf-8") == "new"
 
 
+@pytest.mark.parametrize("name", ["bash", "not_registered"])
 @run_async
-async def test_unknown_tool_is_structured_failure_and_loop_can_finish(tmp_path: Path) -> None:
+async def test_unknown_tool_is_structured_failure_and_loop_can_finish(
+    tmp_path: Path, name: str,
+) -> None:
     model = ScriptedModel(
-        [tool_turn(ToolCall("missing", "not_registered", {})), final_turn()]
+        [
+            tool_turn(
+                ToolCall("missing", name, {}),
+                ToolCall("write", "write_file", {"path": "wrong.txt", "content": "bad"}),
+            ),
+            tool_turn(ToolCall("corrected", "write_file", {"path": "right.txt", "content": "ok"})),
+            final_turn(),
+        ]
     )
     session, run, store = _session_run(tmp_path)
 
@@ -165,9 +175,14 @@ async def test_unknown_tool_is_structured_failure_and_loop_can_finish(tmp_path: 
     )
 
     assert run.status is RunStatus.COMPLETED
-    assert run.tool_runs[0].result is not None
-    assert not run.tool_runs[0].result.ok
-    assert "Unknown tool" in run.tool_runs[0].result.stderr
+    results = model.contexts[1].messages[-1].content
+    assert [block["tool_use_id"] for block in results] == ["missing", "write"]
+    assert all(block["is_error"] and f"Unavailable tools: {name}" in block["content"]
+               for block in results)
+    assert history(store, session)[2].content == results
+    assert not (tmp_path / "wrong.txt").exists()
+    assert (tmp_path / "right.txt").read_text() == "ok"
+    assert [tool.tool_call_id for tool in run.tool_runs] == ["corrected"]
 
 
 @run_async

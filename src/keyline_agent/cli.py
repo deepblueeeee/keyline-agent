@@ -14,6 +14,7 @@ import sys
 import tempfile
 import warnings
 from collections.abc import Awaitable, Mapping, Sequence
+from datetime import datetime, timedelta, timezone
 from functools import partial
 from pathlib import Path
 
@@ -79,6 +80,7 @@ from keyline_agent.tools.shell import ApprovalCallback, AsyncApprovalCallback
 from keyline_agent.worktrees.manager import WorktreeManager
 
 _WAITING_EXIT_CODE = 2
+_DISPLAY_TIMEZONE = timezone(timedelta(hours=8))
 
 
 def _agent_specs(settings: RuntimeSettings, registry: ToolRegistry) -> dict[str, AgentSpec]:
@@ -151,8 +153,8 @@ def _async_approval_callback(
     return approve
 
 
-def _announce_approval_mode(mode: ApprovalMode) -> None:
-    if mode is ApprovalMode.DANGEROUS_ONLY:
+def _announce_approval_mode(mode: ApprovalMode, *, verbose: bool) -> None:
+    if mode is ApprovalMode.DANGEROUS_ONLY and verbose:
         print(
             "Approval mode: dangerous_only (conservative heuristic; tests, scripts, "
             "and Secret commands still require confirmation)."
@@ -514,7 +516,7 @@ async def _run_real(args: argparse.Namespace) -> int:
     if not args.request.strip():
         raise KeylineError("Run request must not be empty")
     settings = load_runtime_settings(model_override=args.model)
-    _announce_approval_mode(settings.approval_mode)
+    _announce_approval_mode(settings.approval_mode, verbose=args.verbose)
     store = _state_store()
     session = Session(workspace=workspace)
     terminal = TerminalInput(verbose=args.verbose)
@@ -582,7 +584,7 @@ async def _resume_session(args: argparse.Namespace) -> int:
         resume_paused_run(session, paused_run, store=store, max_steps=limit)
     await run_blocking(lambda: reclaim_session_worktrees(session, store, WorktreeManager(), print))
     settings = load_runtime_settings()
-    _announce_approval_mode(settings.approval_mode)
+    _announce_approval_mode(settings.approval_mode, verbose=args.verbose)
     terminal = TerminalInput(verbose=args.verbose)
     approval = _approval_callback(settings.approval_mode, terminal=terminal)
     registry = create_default_registry(
@@ -616,6 +618,12 @@ async def _resume_session(args: argparse.Namespace) -> int:
     )
 
 
+def _display_timestamp(timestamp: str) -> str:
+    return datetime.fromisoformat(timestamp).astimezone(_DISPLAY_TIMEZONE).isoformat(
+        sep=" ", timespec="seconds",
+    )
+
+
 def _list_sessions(_args: argparse.Namespace) -> int:
     store = _state_store()
     sessions = store.list_sessions()
@@ -625,14 +633,15 @@ def _list_sessions(_args: argparse.Namespace) -> int:
     for session in sessions:
         runs = store.list_runs(session.session_id)
         if not runs:
-            print(f"{session.session_id}  empty      {session.created_at}  [{session.workspace}]")
+            created = _display_timestamp(session.created_at)
+            print(f"{session.session_id}  empty      {created}  [{session.workspace}]")
             continue
         run = latest_run(session, runs)
         request = (store.initial_request(run.run_id) or "(request unavailable)").replace("\n", " ")
         if len(request) > 60:
             request = request[:57] + "..."
         print(
-            f"{session.session_id}  {run.status.value:<9}  {run.updated_at}  "
+            f"{session.session_id}  {run.status.value:<9}  {_display_timestamp(run.updated_at)}  "
             f"{request}  [{session.workspace}]"
         )
     return 0
@@ -644,7 +653,7 @@ def _inspect_session(args: argparse.Namespace) -> int:
     runs = store.list_runs(session.session_id)
     print(f"Session:   {session.session_id}")
     print(f"Workspace: {session.workspace}")
-    print(f"Created:   {session.created_at}")
+    print(f"Created:   {_display_timestamp(session.created_at)}")
     print(f"Latest run messages: {store.message_count(runs[-1].context_scope_id) if runs else 0}")
     print("Runs:")
     for run in runs:
@@ -915,7 +924,7 @@ def _parser() -> argparse.ArgumentParser:
         help="manage local configuration",
         description=(
             "Edit ~/.keyline-agent/config.toml to set [approval] mode to "
-            "always_ask, dangerous_only, or allow_all."
+            "dangerous_only (default), always_ask, or allow_all."
         ),
     )
     config_subparsers = config_parser.add_subparsers(dest="config_command", required=True)

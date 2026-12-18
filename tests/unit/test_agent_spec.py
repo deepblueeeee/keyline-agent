@@ -3,7 +3,6 @@ import pytest
 from keyline_agent.context import ContextStateError
 from keyline_agent.context.budget import ContextBudgetPolicy
 from keyline_agent.context.manager import AgentContextManager
-from keyline_agent.models.errors import ModelProtocolError
 from keyline_agent.models.protocol import ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.agents import (
@@ -162,23 +161,28 @@ async def test_agent_tool_allowance_blocks_unexpected_tool_call(tmp_path) -> Non
         agent_spec_id="reader",
     )
     model = ScriptedModel(
-        [_tool_turn(ToolCall("write", "write_file", {"path": "bad.txt", "content": "bad"}))]
+        [
+            _tool_turn(ToolCall("write", "write_file", {"path": "bad.txt", "content": "bad"})),
+            _final_turn(),
+        ]
     )
     spec = AgentSpec("reader", "scripted", "Read only.", allowed_tools={"read_file"})
 
-    with pytest.raises(ModelProtocolError, match="cannot use tool write_file"):
-        await start_run(
-            session,
-            run,
-            model,
-            create_default_registry(lambda _cwd, _argv: True),
-            request="Read the workspace",
-            store=store,
-            agent_spec=spec,
-        )
+    await start_run(
+        session,
+        run,
+        model,
+        create_default_registry(lambda _cwd, _argv: True),
+        request="Read the workspace",
+        store=store,
+        agent_spec=spec,
+    )
 
-    assert run.status is RunStatus.FAILED
+    assert run.status is RunStatus.COMPLETED
     assert not (tmp_path / "bad.txt").exists()
+    result = model.contexts[1].messages[-1].content[0]
+    assert result["tool_use_id"] == "write" and result["is_error"]
+    assert "Unavailable tools: write_file" in result["content"]
 
 
 @run_async

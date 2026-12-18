@@ -32,7 +32,7 @@ def test_defaults_and_config_path(tmp_path: Path, monkeypatch: pytest.MonkeyPatc
     assert settings.context.context_window_tokens == 224_000
     assert settings.context.reserved_output_tokens == 16_384
     assert settings.context.pressure_trigger_ratio == 0.8
-    assert settings.approval_mode is ApprovalMode.ALWAYS_ASK
+    assert settings.approval_mode is ApprovalMode.DANGEROUS_ONLY
     assert settings.max_model_requests == 4
 
 
@@ -96,7 +96,7 @@ def test_invalid_settings_fail_before_run(
         load_runtime_settings()
 
 
-@pytest.mark.parametrize("mode", (ApprovalMode.DANGEROUS_ONLY, ApprovalMode.ALLOW_ALL))
+@pytest.mark.parametrize("mode", list(ApprovalMode))
 def test_approval_mode_loads(tmp_path: Path, mode: ApprovalMode) -> None:
     _write_config(tmp_path / ".keyline-agent", f"[approval]\nmode = '{mode.value}'\n")
 
@@ -112,7 +112,7 @@ def test_config_file_must_not_be_workspace_redirect_or_symlink(
         "[approval]\nmode = 'allow_all'\n", encoding="utf-8"
     )
     monkeypatch.setenv("KEYLINE_HOME", str(workspace_state))
-    assert load_runtime_settings().approval_mode is ApprovalMode.ALWAYS_ASK
+    assert load_runtime_settings().approval_mode is ApprovalMode.DANGEROUS_ONLY
 
     home = tmp_path / ".keyline-agent"
     home.mkdir(mode=0o700)

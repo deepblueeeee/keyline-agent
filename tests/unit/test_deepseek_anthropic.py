@@ -3,6 +3,8 @@ from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
+import anthropic
+import httpx
 import pytest
 from anthropic.types import Message
 
@@ -17,6 +19,7 @@ from keyline_agent.models.errors import ModelProtocolError, ModelProviderError
 from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelUsage
 from keyline_agent.runtime.dependencies import resolve_text_dependency
 from keyline_agent.runtime.loop import continue_run, start_run
+from keyline_agent.runtime.recovery import resume_paused_run, resume_run
 from keyline_agent.runtime.runs import create_followup_run
 from keyline_agent.runtime.secret_dependencies import resolve_secret_dependency
 from keyline_agent.runtime.state import Run, RunStatus, Session
@@ -202,6 +205,53 @@ async def test_loop_round_trips_thinking_and_tool_result(tmp_path: Path) -> None
     assert second_messages[-2]["content"][0]["type"] == "thinking"
     assert second_messages[-2]["content"][0]["signature"] == "signed"
     assert second_messages[-1]["content"][0]["tool_use_id"] == "call-1"
+
+
+@pytest.mark.parametrize("timeout_count", [1, 2])
+@run_async
+async def test_timeout_retry_or_pause_and_resume_without_replaying_tools(
+    tmp_path: Path, timeout_count: int,
+) -> None:
+    timeout = anthropic.APITimeoutError(httpx.Request("POST", "https://example.test"))
+    client = FakeClient([
+        {"stop_reason": "tool_use", "content": [{
+            "type": "tool_use", "id": "write", "name": "write_file",
+            "input": {"path": "created.txt", "content": "new"},
+        }]},
+        *([timeout] * timeout_count),
+        {"stop_reason": "end_turn", "content": [{"type": "text", "text": "Done"}]},
+    ])
+    model = DeepSeekAnthropicModel(api_key="canary", client=client)
+    session = Session(workspace=tmp_path)
+    store = fresh_store(tmp_path, session)
+    run = Run(session_id=session.session_id, agent_spec_id=TEST_AGENT_SPEC.spec_id)
+    registry = create_default_registry(lambda _cwd, _argv: True)
+    await start_run(
+        session, run, model, registry, request="Write once", store=store,
+        agent_spec=TEST_AGENT_SPEC,
+    )
+
+    restored = store.load_run(run.run_id)
+    if timeout_count == 2:
+        assert restored.status is RunStatus.PAUSED
+        assert restored.error == "DeepSeek request timed out"
+        assert restored.model_turns == 1
+        assert len(client.messages.requests) == 3
+        original = history(store, session)
+        resume_paused_run(session, restored, store=store)
+        (tmp_path / "created.txt").write_text("changed between requests")
+        await resume_run(
+            session, restored, model, registry, store=store, agent_spec=TEST_AGENT_SPEC,
+        )
+        assert history(store, session)[:-1] == original
+        assert (tmp_path / "created.txt").read_text() == "changed between requests"
+
+    completed = store.load_run(run.run_id)
+    assert completed.status is RunStatus.COMPLETED and completed.error is None
+    assert completed.model_turns == 2
+    assert [tool.tool_call_id for tool in completed.tool_runs] == ["write"]
+    assert len(client.messages.requests) == timeout_count + 2
+    assert client.messages.requests[1] == client.messages.requests[2]
 
 
 @run_async

@@ -14,7 +14,7 @@ from keyline_agent.context.state import ContextCheckpoint
 from keyline_agent.errors import KeylineError
 from keyline_agent.memory.workspace import WorkspaceMemoryError, snapshot_memory
 from keyline_agent.models.base import ModelAdapter, ToolDefinition
-from keyline_agent.models.errors import ModelProtocolError
+from keyline_agent.models.errors import ModelProtocolError, ModelTimeoutError
 from keyline_agent.models.protocol import ModelContext, ModelMessage, ToolCall
 from keyline_agent.runtime.agents import AgentSpec, model_name_for_run
 from keyline_agent.runtime.errors import (
@@ -352,6 +352,7 @@ async def _run_turns(
         ))
         and (delegation is not None or definition.name not in WORKTREE_TOOL_NAMES)
     )
+    available_tools = {definition.name for definition in definitions}
     retried_output = False
     while True:
         if run.max_steps and run.model_turns >= run.max_steps:
@@ -398,13 +399,6 @@ async def _run_turns(
             if not turn.content:
                 raise ModelProtocolError("Model returned an empty turn")
             _validate_turn_tool_calls(turn.content, turn.tool_calls)
-            for call in turn.tool_calls:
-                if call.name not in agent_spec.allowed_tools or (
-                    run.parent_run_id is not None and call.name == DELEGATE_TOOL.name
-                ):
-                    raise ModelProtocolError(
-                        f"Agent {agent_spec.spec_id} cannot use tool {call.name}"
-                    )
             context_manager.record_usage(
                 store.load_context_scope(run.context_scope_id), context, definitions, turn
             )
@@ -423,7 +417,22 @@ async def _run_turns(
                 delegate_calls = tuple(
                     call for call in turn.tool_calls if call.name == DELEGATE_TOOL.name
                 )
-                if delegate_calls and len(delegate_calls) != len(turn.tool_calls):
+                unavailable = {call.name for call in turn.tool_calls} - available_tools
+                if unavailable:
+                    error = ToolResult(
+                        ok=False,
+                        stderr=(
+                            f"Unavailable tools: {', '.join(sorted(unavailable))}. "
+                            "No tools in this turn were executed. Use only allowed tools "
+                            "provided in this request."
+                        ),
+                    )
+                    _append_tool_results(
+                        pending_messages, run, turn.tool_calls,
+                        tuple(error for _call in turn.tool_calls),
+                    )
+                    messages_after_checkpoint.append("Rejected unavailable tool calls")
+                elif delegate_calls and len(delegate_calls) != len(turn.tool_calls):
                     _append_tool_results(
                         pending_messages,
                         run,
@@ -548,7 +557,7 @@ async def _run_turns(
                 raise ModelProtocolError(
                     "Model stopped without tool calls or a non-empty final end_turn response"
                 )
-        except CompactionPaused as exc:
+        except (CompactionPaused, ModelTimeoutError) as exc:
             run.error = str(exc)
             run.transition(RunStatus.PAUSED)
             _checkpoint(session, run, store, context_manager, pending_messages)

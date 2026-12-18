@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from enum import StrEnum
 from pathlib import Path
 
-from keyline_agent.config.paths import private_state_roots
+from keyline_agent.config.paths import keyline_home, private_state_roots
 
 
 class ApprovalMode(StrEnum):
@@ -26,54 +27,81 @@ def requires_approval(
         return True
     if mode is ApprovalMode.ALLOW_ALL:
         return False
-    if with_secret:
+    if with_secret or not argv:
         return True
-    return not _low_risk_command(cwd, argv)
+    try:
+        return not _low_risk_command(cwd.resolve(), argv)
+    except (OSError, RuntimeError, ValueError):
+        return True
 
 
 def _workspace_path(cwd: Path, value: str) -> bool:
-    path = Path(value.split("::", 1)[0])
-    if value.startswith("-") or path.is_absolute() or ".." in path.parts:
+    path = Path(value)
+    if not value or value == "-" or ".." in path.parts:
         return False
-    resolved = (cwd / path).resolve(strict=False)
-    return resolved.is_relative_to(cwd.resolve()) and not any(
-        resolved.is_relative_to(root) for root in private_state_roots()
-    )
+    return (cwd / path).resolve().is_relative_to(cwd)
+
+
+def _workspace_executable(cwd: Path, executable: str) -> bool:
+    for directory in os.get_exec_path():
+        path = cwd / directory / executable
+        if (
+            (Path(os.path.abspath(path)).is_relative_to(cwd) or path.resolve().is_relative_to(cwd))
+            and path.is_file() and os.access(path, os.X_OK)
+        ):
+            return True
+    return False
 
 
 def _low_risk_command(cwd: Path, argv: tuple[str, ...]) -> bool:
-    if not argv:
+    if any(
+        root.is_relative_to(cwd) or cwd.is_relative_to(root)
+        for root in (*private_state_roots(), keyline_home())
+    ):
         return False
-    if any(root.is_relative_to(cwd.resolve()) for root in private_state_roots()):
+    executable, *args = argv
+    # Git can run workspace-configured helpers even for status and diff.
+    if executable not in {"pwd", "ls", "rg", "cat", "wc", "ruff"}:
         return False
-    if "/" in argv[0] or "\\" in argv[0]:
+    if _workspace_executable(cwd, executable):
         return False
-    executable = Path(argv[0]).name
-    args = argv[1:]
     if executable == "pwd":
         return not args
-    if executable == "ls":
-        return all(arg in {"-a", "-l", "-la", "-al"} or _workspace_path(cwd, arg) for arg in args)
-    if executable == "git":
-        return args in {
-            ("status",),
-            ("status", "--short"),
-            ("status", "--porcelain"),
-            ("diff", "--no-ext-diff"),
-            ("diff", "--no-ext-diff", "--stat"),
-        }
+    if executable == "ruff":
+        # Override project settings that can enable file fixes or cache writes.
+        return (
+            args[:1] == ["check"] and {"--no-fix", "--no-cache"}.issubset(args)
+            and all(
+                arg in {"-q", "--no-fix", "--no-cache"}
+                or (not arg.startswith("-") and _workspace_path(cwd, arg))
+                for arg in args[1:]
+            )
+        )
+    positional = []
+    flags = []
+    options = True
+    for arg in args:
+        if options and arg == "--":
+            options = False
+        elif options and arg.startswith("-"):
+            flags.append(arg)
+        else:
+            positional.append(arg)
+    if executable in {"ls", "cat", "wc"}:
+        allowed_flags = set({"ls": "1AaFdhilpRrt", "cat": "bensv", "wc": "clmw"}[executable])
+        return (
+            (executable == "ls" or bool(positional))
+            and all(len(flag) > 1 and set(flag[1:]) <= allowed_flags for flag in flags)
+            and all(_workspace_path(cwd, path) for path in positional)
+        )
     if executable == "rg":
-        if args == ("--files",):
-            return True
-        if args and args[0] == "-n":
-            args = args[1:]
-        return bool(args) and not args[0].startswith("-") and len(args) <= 2 and (
-            len(args) == 1 or _workspace_path(cwd, args[1])
-        )
-    if executable == "ruff" and args and args[0] == "check":
-        return all(
-            arg in {"-q", "--no-fix"}
-            or (not arg.startswith("-") and _workspace_path(cwd, arg))
-            for arg in args[1:]
-        )
+        if flags == ["--files"]:
+            return all(_workspace_path(cwd, path) for path in positional)
+        return len(positional) >= 2 and all(
+            flag in {
+                "-n", "--line-number", "-i", "--ignore-case", "-F", "--fixed-strings",
+                "-l", "--files-with-matches", "-c", "--count", "-S", "--smart-case",
+            }
+            for flag in flags
+        ) and all(_workspace_path(cwd, path) for path in positional[1:])
     return False

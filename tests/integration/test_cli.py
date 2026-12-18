@@ -16,12 +16,14 @@ import keyline_agent.runtime.loop as runtime_loop
 from keyline_agent.config import credentials as provider_credentials
 from keyline_agent.config.approval import ApprovalMode
 from keyline_agent.context.manager import AgentContextManager
-from keyline_agent.models.protocol import ModelContext, ModelTurn, ToolCall
+from keyline_agent.models.protocol import ModelContext, ModelMessage, ModelTurn, ToolCall
 from keyline_agent.models.scripted import ScriptedModel
 from keyline_agent.runtime.state import (
     DependencyStatus,
+    Run,
     RunStatus,
     SecretHandleStatus,
+    Session,
 )
 from keyline_agent.storage.sqlite import SQLiteStateStore
 from keyline_agent.tools import create_default_registry
@@ -321,7 +323,7 @@ def test_config_show_displays_effective_nonsecret_settings(
     assert "max_tokens = 4096" in captured.out
     assert "context_window_tokens = 131072" in captured.out
     assert "compaction_output_tokens = 65536" in captured.out
-    assert 'mode = "always_ask"' in captured.out
+    assert 'mode = "dangerous_only"' in captured.out
     assert "pressure_trigger_ratio" not in captured.out
     assert "reserved_output_tokens" not in captured.out
     assert "never-print-this-key" not in captured.out + captured.err
@@ -346,6 +348,35 @@ def test_command_approval_modes_apply_with_noninteractive_stdin(
     )
     assert approved.ok
     assert approved.stdout.strip() == "ran"
+
+
+@pytest.mark.parametrize("strict", [False, True])
+def test_recursive_list_uses_the_effective_cli_approval_mode(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+    strict: bool,
+) -> None:
+    home = tmp_path / "state"
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    (workspace / "visible.txt").touch()
+    monkeypatch.setenv("KEYLINE_HOME", str(home))
+    monkeypatch.setattr(sys, "stdin", _TTY(False))
+    if strict:
+        cli.settings_path().parent.mkdir(mode=0o700)
+        cli.settings_path().write_text("[approval]\nmode = 'always_ask'\n", encoding="utf-8")
+    model = ScriptedModel([
+        cli._tool_turn(ToolCall("list", "run_shell", {"argv": ["ls", "-la", "-R"]})),
+        _finish("Done"),
+    ])
+    monkeypatch.setattr(cli, "_create_real_model", lambda _: model)
+
+    assert cli.main(["run", str(workspace), "List the files"]) == 0
+
+    run, = _store(home).list_runs()
+    shell, = run.tool_runs
+    assert shell.result is not None and shell.result.ok is not strict
+    assert ("visible.txt" in shell.result.stdout) is not strict
+    assert ("Approval required" in capsys.readouterr().out) is strict
 
 
 def test_run_uses_configured_provider_and_context_budgets(
@@ -769,6 +800,34 @@ def test_batch_wait_does_not_block_sibling_and_joins_after_resume(
     ]
 
 
+def test_cli_displays_session_times_in_utc_plus_eight(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str],
+) -> None:
+    home = tmp_path / "state"
+    monkeypatch.setenv("KEYLINE_HOME", str(home))
+    store = _store(home)
+    created = "2026-12-07T19:04:05.123456+00:00"
+    updated = "2026-12-08T00:02:03+00:00"
+    session = Session(workspace=tmp_path, created_at=created)
+    store.create_session(session)
+
+    assert cli.main(["list"]) == 0
+    assert "empty      2026-12-08 03:04:05+08:00" in capsys.readouterr().out
+
+    monkeypatch.setattr("keyline_agent.storage.sqlite.utc_now", lambda: updated)
+    run = Run(session.session_id, "main")
+    run.transition(RunStatus.RUNNING)
+    prompt = ModelMessage("user", ({"type": "text", "text": "Inspect time"},), run.run_id)
+    store.create_run(session, run, (prompt,))
+
+    assert cli.main(["list"]) == 0
+    assert "2026-12-08 08:02:03+08:00" in capsys.readouterr().out
+    assert cli.main(["inspect", session.session_id]) == 0
+    assert "Created:   2026-12-08 03:04:05+08:00" in capsys.readouterr().out
+    assert store.load_session(session.session_id).created_at == created
+    assert store.load_run(run.run_id).updated_at == updated
+
+
 def test_wait_survives_noninteractive_exit_interrupt_and_resume(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -915,12 +974,11 @@ with urllib.request.urlopen(request, timeout=3) as response:
     )
 
     home = tmp_path / "state"
-    if approval_mode is not ApprovalMode.ALWAYS_ASK:
-        config_home = Path.home() / ".keyline-agent"
-        config_home.mkdir(mode=0o700)
-        (config_home / "config.toml").write_text(
-            f"[approval]\nmode = '{approval_mode.value}'\n", encoding="utf-8"
-        )
+    config_home = Path.home() / ".keyline-agent"
+    config_home.mkdir(mode=0o700)
+    (config_home / "config.toml").write_text(
+        f"[approval]\nmode = '{approval_mode.value}'\n", encoding="utf-8"
+    )
     model = _SecretFlagshipModel(api_url)
     monkeypatch.setenv("KEYLINE_HOME", str(home))
     monkeypatch.setattr(cli, "_create_real_model", lambda _name: model)

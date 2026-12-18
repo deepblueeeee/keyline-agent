@@ -15,6 +15,7 @@ from keyline_agent.models.base import (
     close_model,
     model_limits,
 )
+from keyline_agent.models.errors import ModelTimeoutError
 from keyline_agent.models.protocol import ModelContext, ModelTurn
 from keyline_agent.runtime.errors import AgentLoopError, UserCancelledError
 from keyline_agent.runtime.progress import run_identity
@@ -187,5 +188,10 @@ class _ScheduledModel:
     async def complete(
         self, context: ModelContext, tools: tuple[ToolDefinition, ...]
     ) -> ModelTurn:
-        async with self.scheduler._requests:
-            return await self.delegate.complete(context, tools)
+        try:
+            async with self.scheduler._requests:
+                return await self.delegate.complete(context, tools)
+        except ModelTimeoutError:
+            # Retry the same model request once, releasing the slot between attempts.
+            async with self.scheduler._requests:
+                return await self.delegate.complete(context, tools)

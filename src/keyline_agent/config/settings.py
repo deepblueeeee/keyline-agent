@@ -44,7 +44,7 @@ def load_runtime_settings(*, model_override: str | None = None) -> RuntimeSettin
     _check_keys(model, {"max_tokens"}, "model")
     _check_keys(context, {"context_window_tokens", "compaction_output_tokens"}, "context")
     _check_keys(approval, {"mode"}, "approval")
-    raw_mode = approval.get("mode", ApprovalMode.ALWAYS_ASK.value)
+    raw_mode = approval.get("mode", ApprovalMode.DANGEROUS_ONLY.value)
     if not isinstance(raw_mode, str):
         raise KeylineError(
             "approval.mode must be always_ask, dangerous_only, or allow_all"

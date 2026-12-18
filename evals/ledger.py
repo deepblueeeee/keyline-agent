@@ -130,6 +130,11 @@ class BudgetedModel:
                 if record.get("stop_reason") == "max_tokens":
                     record["compaction"]["outcome"] = "truncated"
                     self.write(record)
+                elif record.get("error") == "ModelTimeoutError":
+                    record["compaction"].update(
+                        outcome="rejected", runtime_error=record["error"],
+                    )
+                    self.write(record)
                 elif self.observe_compaction:
                     self.compaction_record = record
                 else:

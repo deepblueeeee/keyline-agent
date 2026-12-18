@@ -8,7 +8,7 @@ from typing import Any
 import anthropic
 
 from keyline_agent.models.base import ModelLimits, ToolDefinition
-from keyline_agent.models.errors import ModelProtocolError, ModelProviderError
+from keyline_agent.models.errors import ModelProtocolError, ModelProviderError, ModelTimeoutError
 from keyline_agent.models.protocol import (
     ContentBlock,
     ModelContext,
@@ -68,6 +68,8 @@ class DeepSeekAnthropicModel:
             return _normalize_response(response)
         except ModelProtocolError:
             raise
+        except anthropic.APITimeoutError:
+            raise ModelTimeoutError("DeepSeek request timed out") from None
         except anthropic.APIError as exc:
             status = getattr(exc, "status_code", None)
             suffix = f", HTTP {status}" if status is not None else ""
